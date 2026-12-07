@@ -4,7 +4,10 @@ import './index.css'
 import App from './App.tsx'
 import { ErrorBoundary } from './components/error-boundary'
 
-createRoot(document.getElementById('root')!).render(
+const root = document.getElementById('root')
+if (!root) throw new Error('#root element missing')
+
+createRoot(root).render(
   <StrictMode>
     <ErrorBoundary>
       <App />

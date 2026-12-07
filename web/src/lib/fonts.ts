@@ -1,47 +1,24 @@
-import { FONT_OPTIONS, type TransportInfo } from '@/types'
+import { FONTS, type FontKey, type TransportInfo } from '@/types'
 
-const dynamicCss: Partial<Record<string, () => Promise<unknown>>> = {
+/** Japanese fonts ship as unicode-range subsets; only their @font-face CSS is lazy. */
+const subsetCss: Partial<Record<FontKey, () => Promise<unknown>>> = {
   'kaisei-tokumin': () => import('../generated/font-faces-kaisei-tokumin.css'),
   'noto-sans-jp': () => import('../generated/font-faces-noto-sans-jp.css'),
   'noto-serif-jp': () => import('../generated/font-faces-noto-serif-jp.css'),
 }
 
-/** All text that may be drawn into the watermark; font subsets are loaded for these glyphs. */
+/** All text that may be drawn into the watermark, so the needed subsets load. */
 export function overlayText(info: TransportInfo): string {
+  const { flight, train, road, spot, photo } = info
   return [
-    info.airlineCode,
-    info.flightNumber,
-    info.registrationNumber,
-    info.departureAirportCode,
-    info.departureAirportName,
-    info.arrivalAirportCode,
-    info.arrivalAirportName,
-    info.railwayLineName,
-    info.trainName,
-    info.vehicleModel,
-    info.departureStationName,
-    info.arrivalStationName,
-    info.transportName,
-    info.departurePlaceName,
-    info.destinationPlaceName,
-    info.spotLine1,
-    info.spotLine2,
-    info.spotLine3,
-    info.photoLocationName,
-    String(info.year),
-    String(info.month),
-    String(info.day),
-    String(info.hour),
-    String(info.minute),
-  ]
-    .filter(Boolean)
-    .join(' ')
+    flight.airline, flight.number, flight.registration, flight.from.code, flight.from.name, flight.to.code, flight.to.name,
+    train.line, train.name, train.vehicle, train.from.name, train.to.name,
+    road.title, road.from.name, road.to.name,
+    ...spot.lines, photo.name, info.date, info.time,
+  ].join(' ')
 }
 
-export async function loadOverlayFont(font: string, text: string): Promise<void> {
-  const family = FONT_OPTIONS.find((option) => option.value === font)?.family ?? 'system-ui'
-  await dynamicCss[font]?.()
-  if (typeof document !== 'undefined' && document.fonts) {
-    await document.fonts.load(`700 40px ${family}`, text)
-  }
+export async function loadOverlayFont(font: FontKey, text: string): Promise<void> {
+  await subsetCss[font]?.()
+  await document.fonts.load(`700 40px ${FONTS[font].family}`, text)
 }

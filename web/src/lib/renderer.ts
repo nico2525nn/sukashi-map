@@ -1,16 +1,5 @@
+import { formatLatLon, greatCircle } from '@/lib/geo'
 import {
-  currentGpsCoord,
-  endCoord,
-  mapAnchorPoints,
-  startCoord,
-  type Coord,
-  type OverlayCorner,
-  type OverlayStyle,
-  type TransportInfo,
-} from '@/types'
-import { formatLatLon, greatCircle, wasmReady } from '@/lib/geo'
-import {
-  boundsAround,
   findEnclosingRing,
   isInJapan,
   isInUs,
@@ -19,8 +8,20 @@ import {
   type MapDatasets,
   type Ring,
 } from '@/lib/map-data'
+import {
+  endpoints,
+  flightCode,
+  FONTS,
+  leg,
+  mapAnchorPoints,
+  type Coord,
+  type OverlayStyle,
+  type Placement,
+  type TextRole,
+  type TransportInfo,
+} from '@/types'
 
-export interface BoundsRect {
+export interface Rect {
   x: number
   y: number
   width: number
@@ -28,1406 +29,632 @@ export interface BoundsRect {
 }
 
 export interface OverlayLayout {
-  textBounds: BoundsRect
-  mapBounds: BoundsRect | null
+  text: Rect
+  map: Rect | null
 }
 
-export interface RenderOptions {
+export interface OverlayInput {
   width: number
   height: number
   info: TransportInfo
   style: OverlayStyle
   datasets: MapDatasets
-  /** When true the source image is already drawn; map/text use this context. */
-  ctx: CanvasRenderingContext2D
-  selected?: 'text' | 'map' | null
-  /** Optional preview-only cache so text changes do not redraw the map. */
-  mapLayer?: MapLayerCache
-  /** Preview map raster scale (1 = full backing-store resolution). */
-  mapScale?: number
-  /** Rebuild the map raster instead of using a transformed cache after idle. */
-  forceMapRedraw?: boolean
 }
 
-export interface MapLayerCache {
-  canvas: HTMLCanvasElement | null
-  rect: BoundsRect | null
-  mapInfo: MapInfoKey | null
-  world: Ring[] | null
-  japanCoast: Ring[] | null
-  japanPrefectures: Ring[] | null
-  japanWater: Ring[] | null
-  usStates: Ring[] | null
-  width: number
+/** Preview-only raster of the map so text edits and drags do not redraw coastlines. */
+export interface MapLayer {
+  canvas: HTMLCanvasElement
+  key: string
+  info: TransportInfo | null
+  datasets: MapDatasets | null
+  rect: Rect | null
+}
+
+export function createMapLayer(): MapLayer {
+  return { canvas: document.createElement('canvas'), key: '', info: null, datasets: null, rect: null }
+}
+
+// ---------------------------------------------------------------------------
+// Text rows: each row is a list of spans laid out left to right.
+
+export type Span =
+  | { kind: 'text'; text: string; size: number; alpha: number; bold: boolean }
+  | { kind: 'plane'; size: number }
+  | { kind: 'arrow'; size: number }
+  | { kind: 'pin'; size: number }
+  | { kind: 'gap'; size: number }
+
+export interface Row {
+  spans: Span[]
   height: number
-  scale: number
-  wasmReady: boolean
-  mapBoxScale: number
-  mapInternalZoom: number
-  mapInternalPanX: number
-  mapInternalPanY: number
-  mapCorner: OverlayCorner
-  mapFreePos: OverlayStyle['mapFreePos']
-  routeColor: string
-  borderColor: string
-  showOriginPlaneBadge: boolean
 }
 
-export function createMapLayerCache(): MapLayerCache {
+const clamp = (value: number, min: number, max: number, fallback = min) =>
+  Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+
+const scale = (value: number) => clamp(value, 0.5, 2.5, 1)
+
+/** Resolves the global and per-role percentage controls into canvas units. */
+export function overlayUnits(style: OverlayStyle, unit: number): Record<TextRole, number> {
+  const master = unit * scale(style.text.scale)
   return {
-    canvas: null,
-    rect: null,
-    mapInfo: null,
-    world: null,
-    japanCoast: null,
-    japanPrefectures: null,
-    japanWater: null,
-    usStates: null,
-    width: 0,
-    height: 0,
-    scale: 1,
-    wasmReady: false,
-    mapBoxScale: 1,
-    mapInternalZoom: 1,
-    mapInternalPanX: 0,
-    mapInternalPanY: 0,
-    mapCorner: 'BOTTOM_LEFT',
-    mapFreePos: null,
-    routeColor: '#ffffff',
-    borderColor: '#ffffff',
-    showOriginPlaneBadge: true,
+    title: master * scale(style.sizes.title),
+    subtitle: master * scale(style.sizes.subtitle),
+    location: master * scale(style.sizes.location),
+    date: master * scale(style.sizes.date),
   }
 }
 
-interface MapInfoKey {
-  mode: TransportInfo['mode']
-  startLat: number | null
-  startLon: number | null
-  endLat: number | null
-  endLon: number | null
-  currentLat: number | null
-  currentLon: number | null
-  routePolylines: TransportInfo['routePolylines']
+const font = (style: OverlayStyle, size: number, bold: boolean) =>
+  `${bold ? 700 : 400} ${size}px ${FONTS[style.font].family}`
+
+const text = (value: string, size: number, alpha = 1, bold = true): Span | null =>
+  value.trim() ? { kind: 'text', text: value.trim(), size, alpha, bold } : null
+
+/** Present spans separated by gaps; empty when nothing is present. */
+function spaced(gap: number, parts: (Span | null)[]): Span[] {
+  return parts
+    .filter((part): part is Span => part != null)
+    .flatMap((part, i) => (i === 0 ? [part] : [{ kind: 'gap', size: gap } satisfies Span, part]))
 }
 
-function mapInfoKey(info: TransportInfo): MapInfoKey {
-  const start = startCoord(info)
-  const end = endCoord(info)
-  const current = currentGpsCoord(info)
-  return {
-    mode: info.mode,
-    startLat: start?.lat ?? null,
-    startLon: start?.lon ?? null,
-    endLat: end?.lat ?? null,
-    endLon: end?.lon ?? null,
-    currentLat: current?.lat ?? null,
-    currentLon: current?.lon ?? null,
-    routePolylines: info.routePolylines,
-  }
+function spanWidth(ctx: CanvasRenderingContext2D, style: OverlayStyle, span: Span): number {
+  if (span.kind !== 'text') return span.size
+  ctx.font = font(style, span.size, span.bold)
+  return ctx.measureText(span.text).width
 }
 
-function sameMapInfo(a: MapInfoKey | null, b: MapInfoKey): boolean {
-  return (
-    a != null &&
-    a.mode === b.mode &&
-    a.startLat === b.startLat &&
-    a.startLon === b.startLon &&
-    a.endLat === b.endLat &&
-    a.endLon === b.endLon &&
-    a.currentLat === b.currentLat &&
-    a.currentLon === b.currentLon &&
-    a.routePolylines === b.routePolylines
-  )
+export function rowWidth(ctx: CanvasRenderingContext2D, style: OverlayStyle, row: Row): number {
+  return row.spans.reduce((sum, span) => sum + spanWidth(ctx, style, span), 0)
 }
 
-function mapLayerContentValid(
-  cache: MapLayerCache,
-  width: number,
-  height: number,
-  scale: number,
-  info: TransportInfo,
-  style: OverlayStyle,
-  datasets: MapDatasets,
-): boolean {
-  return (
-    cache.canvas != null &&
-    cache.width === width &&
-    cache.height === height &&
-    cache.scale + 1e-6 >= scale &&
-    cache.wasmReady === wasmReady() &&
-    sameMapInfo(cache.mapInfo, mapInfoKey(info)) &&
-    cache.world === datasets.world &&
-    cache.japanCoast === datasets.japanCoast &&
-    cache.japanPrefectures === datasets.japanPrefectures &&
-    cache.japanWater === datasets.japanWater &&
-    cache.usStates === datasets.usStates &&
-    cache.routeColor === style.routeColor &&
-    cache.borderColor === style.borderColor &&
-    cache.showOriginPlaneBadge === style.showOriginPlaneBadge
-  )
+function arrowRows(from: string, to: string, u: number, fits: (row: Row) => boolean): Row[] {
+  const size = 46 * u
+  const arrow = [{ kind: 'arrow', size: 34 * u } satisfies Span, { kind: 'gap', size: 12 * u } satisfies Span]
+  const dep = text(from, size)
+  const arr = text(to, size)
+  if (!dep || !arr) return [{ spans: spaced(0, [dep ?? arr]), height: 54 * u }].filter((r) => r.spans.length)
+  const single: Row = { spans: [dep, { kind: 'gap', size: 12 * u }, ...arrow, arr], height: 54 * u }
+  return fits(single) ? [single] : [{ spans: [dep], height: 52 * u }, { spans: [...arrow, arr], height: 54 * u }]
 }
 
-function mapTransformMatches(cache: MapLayerCache, style: OverlayStyle): boolean {
-  return (
-    cache.mapBoxScale === style.mapBoxScale &&
-    cache.mapInternalZoom === style.mapInternalZoom &&
-    cache.mapInternalPanX === style.mapInternalPanX &&
-    cache.mapInternalPanY === style.mapInternalPanY &&
-    cache.mapCorner === style.mapCorner &&
-    cache.mapFreePos === style.mapFreePos
-  )
-}
-
-/** Approximate rect for a cached map while a drag/slider is in progress. */
-function transformedMapRect(
-  cache: MapLayerCache,
-  style: OverlayStyle,
-  width: number,
-  height: number,
-): BoundsRect | null {
-  const old = cache.rect
-  if (!old) return null
-  const ratio =
-    Number.isFinite(cache.mapBoxScale) && cache.mapBoxScale > 0
-      ? style.mapBoxScale / cache.mapBoxScale
-      : 1
-  const minBound = 0.03 * width * 0.4
-  const boxW = Math.min(Math.max(1, old.width * ratio), width - minBound * 2)
-  const boxH = Math.min(Math.max(1, old.height * ratio), height - minBound * 2)
-  let x: number
-  let y: number
-  if (style.mapFreePos) {
-    const centerX = style.mapFreePos.x * width
-    const centerY = style.mapFreePos.y * height
-    x = Math.min(Math.max(centerX - boxW / 2, minBound), Math.max(minBound, width - boxW - minBound))
-    y = Math.min(Math.max(centerY - boxH / 2, minBound), Math.max(minBound, height - boxH - minBound))
-  } else {
-    const landscape = width > height
-    const margin = 0.03 * width * (landscape ? 0.85 : 1)
-    const pos = mapCornerPosition(style.mapCorner, width, height, boxW, boxH, margin)
-    x = Math.min(Math.max(pos.left, minBound), Math.max(minBound, width - boxW - minBound))
-    y = Math.min(Math.max(pos.top, minBound), Math.max(minBound, height - boxH - minBound))
-  }
-  return { x, y, width: boxW, height: boxH }
-}
-
-function drawTransformedMap(
-  ctx: CanvasRenderingContext2D,
-  cache: MapLayerCache,
-  target: BoundsRect,
-  style: OverlayStyle,
-  width: number,
-  height: number,
-) {
-  if (!cache.canvas || !cache.rect) return
-  const old = cache.rect
-  const scaleX = target.width / old.width
-  const scaleY = target.height / old.height
-  const centerX = old.x + old.width / 2
-  const centerY = old.y + old.height / 2
-  const zoom =
-    Number.isFinite(cache.mapInternalZoom) && cache.mapInternalZoom > 0
-      ? style.mapInternalZoom / cache.mapInternalZoom
-      : 1
-  const panX = (style.mapInternalPanX - cache.mapInternalPanX) * old.width
-  const panY = (style.mapInternalPanY - cache.mapInternalPanY) * old.height
-  ctx.save()
-  ctx.beginPath()
-  ctx.roundRect(
-    target.x,
-    target.y,
-    target.width,
-    target.height,
-    Math.min(18, target.width * 0.06),
-  )
-  ctx.clip()
-  ctx.translate(target.x, target.y)
-  ctx.scale(scaleX, scaleY)
-  ctx.translate(-old.x, -old.y)
-  ctx.translate(centerX + panX, centerY + panY)
-  ctx.scale(zoom, zoom)
-  ctx.translate(-centerX, -centerY)
-  ctx.drawImage(cache.canvas, 0, 0, width, height)
-  ctx.restore()
-}
-
-interface RowBase {
-  height: number
-  width: number
-}
-
-interface SimpleRow extends RowBase {
-  kind: 'simple'
-  text: string
-  size: number
-  alpha: number
-  bold?: boolean
-}
-
-interface DualRow extends RowBase {
-  kind: 'dual'
-  primary: string
-  secondary: string
-  primarySize: number
-  secondarySize: number
-  gap: number
-}
-
-interface IataRow extends RowBase {
-  kind: 'iata'
-  dep: string
-  arr: string
-  size: number
-  iconSize: number
-  gap: number
-  unit: number
-}
-
-interface ArrowRow extends RowBase {
-  kind: 'arrow'
-  left: string | null
-  right: string
-  size: number
-  arrowWidth: number
-  gap: number
-  unit: number
-}
-
-interface AirportRow extends RowBase {
-  kind: 'airport'
-  name: string
-  withPlane: boolean
-  size: number
-  unit: number
-}
-
-interface LocationRow extends RowBase {
-  kind: 'location'
-  text: string
-  size: number
-  pinSize: number
-  unit: number
-}
-
-type Row = SimpleRow | DualRow | IataRow | ArrowRow | AirportRow | LocationRow
-
-const MERCATOR_MAX = 85.05112878
-
-function mercatorY(lat: number): number {
-  const clamped = Math.max(-MERCATOR_MAX, Math.min(MERCATOR_MAX, lat))
-  return Math.log(Math.tan(Math.PI / 4 + (clamped * Math.PI) / 360))
-}
-
-function normalizeLon(lon: number, center: number): number {
-  let value = lon
-  while (value - center > 180) value -= 360
-  while (value - center < -180) value += 360
-  return value
-}
-
-function focusPoints(info: TransportInfo): Coord[] {
-  const start = startCoord(info)
-  const end = endCoord(info)
-  const cur = currentGpsCoord(info)
-  const points: Coord[] = []
-  if (info.mode === 'AIRPLANE' && start && end) {
-    points.push(start, ...greatCircle(start.lat, start.lon, end.lat, end.lon, 64), end)
-    return points
-  }
-  if (info.mode !== 'SPOT') {
-    for (const polyline of info.routePolylines) {
-      for (const point of polyline) points.push(point)
+function transportRows(info: TransportInfo, u: Record<TextRole, number>, fits: (row: Row) => boolean): Row[] {
+  const active = leg(info)
+  switch (active.mode) {
+    case 'AIRPLANE': {
+      const { flight } = active
+      const lineU = Math.max(u.title, u.subtitle)
+      const iata = [flight.from.code, flight.to.code].map((code) => code.trim().toUpperCase())
+      return [
+        {
+          spans: spaced(12 * lineU, [text(flightCode(flight), 46 * u.title), text(flight.registration, 39 * u.subtitle, 0.92)]),
+          height: flightCode(flight) ? 54 * (flight.registration.trim() ? lineU : u.title) : 52 * u.subtitle,
+        },
+        {
+          spans: spaced(15 * u.title, [text(iata[0] ?? '', 52 * u.title), iata.every(Boolean) ? { kind: 'plane', size: 42 * u.title } : null, text(iata[1] ?? '', 52 * u.title)]),
+          height: 62 * u.title,
+        },
+        { spans: spaced(0, [text(flight.from.name, 24 * u.subtitle, 0.88, false)]), height: 30 * u.subtitle },
+        {
+          spans: flight.to.name.trim()
+            ? [{ kind: 'plane', size: 19 * u.subtitle }, { kind: 'gap', size: 9 * u.subtitle }, ...spaced(0, [text(flight.to.name, 24 * u.subtitle, 0.88, false)])]
+            : [],
+          height: 32 * u.subtitle,
+        },
+      ]
     }
-    if (start) points.push(start)
-    if (end) points.push(end)
-    if (!info.routePolylines.length && start && end) {
-      points.push({ lon: (start.lon + end.lon) / 2, lat: Math.max(start.lat, end.lat) + 0.18 })
+    case 'TRAIN': {
+      const { train } = active
+      return [
+        { spans: spaced(0, [text(train.line, 46 * u.title)]), height: 54 * u.title },
+        { spans: spaced(12 * u.subtitle, [text(train.name, 45 * u.subtitle), text(train.vehicle, 39 * u.subtitle, 0.92)]), height: 52 * u.subtitle },
+        ...arrowRows(train.from.name, train.to.name, u.subtitle, fits),
+      ]
     }
+    case 'OTHER':
+      return [
+        { spans: spaced(0, [text(active.road.title, 46 * u.title)]), height: 54 * u.title },
+        ...arrowRows(active.road.from.name, active.road.to.name, u.subtitle, fits),
+      ]
+    case 'SPOT':
+      return active.spot.lines
+        .filter((line) => line.trim())
+        .map((line, i) => {
+          const lineU = i === 0 ? u.title : u.subtitle
+          return { spans: spaced(0, [text(line, 48 * lineU)]), height: 56 * lineU }
+        })
   }
-  if (!points.length && cur) points.push(cur)
-  return points
 }
 
-function singlePointBounds(
-  point: Coord,
-  datasets: MapDatasets,
-): Bounds | null {
-  if (isInJapan(point.lon, point.lat)) {
-    const ring = findEnclosingRing(point.lon, point.lat, datasets.japanPrefectures)
-    if (ring) {
-      const b = ringBounds(ring)
-      if (b) {
-        const cx = (b.minLon + b.maxLon) / 2
-        const cy = (b.minLat + b.maxLat) / 2
-        const halfW = Math.max((b.maxLon - b.minLon) / 2, 0.8)
-        const halfH = Math.max((b.maxLat - b.minLat) / 2, 0.42)
-        return { minLon: cx - halfW, maxLon: cx + halfW, minLat: cy - halfH, maxLat: cy + halfH }
-      }
-    }
-    return boundsAround(point.lon, point.lat, 3, 2.4)
+function locationLabel(info: TransportInfo): string {
+  const { coord, name, display } = info.photo
+  const coordinates = coord ? formatLatLon(coord) : ''
+  switch (display) {
+    case 'NONE':
+      return ''
+    case 'COORDINATES':
+      return coordinates
+    case 'NAME':
+      return name.trim() || coordinates
   }
-  if (isInUs(point.lon, point.lat)) {
-    const ring = findEnclosingRing(point.lon, point.lat, datasets.usStates)
-    if (ring) {
-      const b = ringBounds(ring)
-      if (b) return b
-    }
-    return boundsAround(point.lon, point.lat, 8, 6)
-  }
-  return boundsAround(point.lon, point.lat, 4, 3.2)
 }
 
-function mapCornerPosition(
-  corner: OverlayCorner,
-  width: number,
-  height: number,
-  boxW: number,
-  boxH: number,
-  margin: number,
-): { left: number; top: number } {
-  const left =
-    corner === 'TOP_LEFT' || corner === 'BOTTOM_LEFT' ? margin : Math.max(0, width - margin - boxW)
-  const top =
-    corner === 'TOP_LEFT' || corner === 'TOP_RIGHT' ? margin : Math.max(0, height - margin - boxH)
-  return { left, top }
+export function buildRows(ctx: CanvasRenderingContext2D, info: TransportInfo, style: OverlayStyle, unit: number, width: number): Row[] {
+  const u = overlayUnits(style, unit)
+  const fits = (row: Row) => rowWidth(ctx, style, row) <= width * 0.5
+  const location = locationLabel(info)
+  const date = info.date.replaceAll('-', '/')
+  const dateText = info.dateDisplay === 'DATE_AND_TIME' ? `${date} ${info.time}` : date
+  const rows: Row[] = [
+    ...transportRows(info, u, fits),
+    {
+      spans: location ? [{ kind: 'pin', size: 26 * u.location }, { kind: 'gap', size: 8 * u.location }, ...spaced(0, [text(location, 28 * u.location)])] : [],
+      height: 38 * u.location,
+    },
+    { spans: info.dateDisplay === 'NONE' ? [] : spaced(0, [text(dateText, 25 * u.date, 0.82)]), height: 34 * u.date },
+  ]
+  return rows.filter((row) => row.spans.length > 0)
 }
 
-function drawPlaneGlyph(
-  ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  size: number,
-  color: string,
-  shadow: string,
-  unit: number,
-  rotate = 90,
-) {
-  ctx.save()
-  ctx.translate(cx, cy)
-  ctx.rotate((rotate * Math.PI) / 180)
-  ctx.scale(size / 21, size / 21)
-  ctx.beginPath()
-  ctx.moveTo(9, 4)
-  ctx.lineTo(9, 2)
-  ctx.lineTo(1, -3)
-  ctx.lineTo(1, -8.5)
-  ctx.bezierCurveTo(1, -9.33, 0.33, -10, -0.5, -10)
-  ctx.bezierCurveTo(-1.33, -10, -2, -9.33, -2, -8.5)
-  ctx.lineTo(-2, -3)
-  ctx.lineTo(-10, 2)
-  ctx.lineTo(-10, 4)
-  ctx.lineTo(-2, 1.5)
-  ctx.lineTo(-2, 7)
-  ctx.lineTo(-4, 8.5)
-  ctx.lineTo(-4, 10)
-  ctx.lineTo(-0.5, 9)
-  ctx.lineTo(3, 10)
-  ctx.lineTo(3, 8.5)
-  ctx.lineTo(1, 7)
-  ctx.lineTo(1, 1.5)
-  ctx.closePath()
-  ctx.shadowColor = shadow
-  ctx.shadowBlur = 6 * unit
-  ctx.shadowOffsetY = unit
-  ctx.fillStyle = color
-  ctx.fill()
-  ctx.restore()
+// ---------------------------------------------------------------------------
+// Glyphs
+
+const luminance = (hex: string) => {
+  const [r = 1, g = 1, b = 1] = (/^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(hex)?.slice(1) ?? []).map(
+    (part) => parseInt(part, 16) / 255,
+  )
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-function drawPlaneDisc(
-  ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  r: number,
-  angle: number,
-) {
-  ctx.save()
-  ctx.shadowColor = 'rgba(0,0,0,0.35)'
-  ctx.shadowBlur = r * 0.7
-  ctx.fillStyle = '#ffffff'
-  ctx.beginPath()
-  ctx.arc(cx, cy, r, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.shadowColor = 'transparent'
-  drawPlaneGlyph(ctx, cx, cy, r * 1.45, '#263238', 'rgba(0,0,0,0.35)', r / 10, angle + 90)
-  ctx.restore()
+function withAlpha(hex: string, alpha: number): string {
+  const parts = /^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(hex)?.slice(1)
+  return parts ? `rgba(${parts.map((p) => parseInt(p, 16)).join(',')},${alpha})` : hex
 }
 
-function drawBullseye(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  r: number,
-  color: string,
-) {
-  ctx.save()
-  ctx.shadowColor = 'rgba(0,0,0,0.35)'
-  ctx.shadowBlur = r * 0.7
-  ctx.fillStyle = 'rgba(255,255,255,0.9)'
+const textShadow = (color: string) => (luminance(color) < 0.25 ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.65)')
+
+function circle(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, fill: string) {
+  ctx.fillStyle = fill
   ctx.beginPath()
   ctx.arc(x, y, r, 0, Math.PI * 2)
   ctx.fill()
+}
+
+function drawPlane(ctx: CanvasRenderingContext2D, [cx, cy]: [number, number], size: number, color: string, degrees = 90) {
+  ctx.save()
+  ctx.translate(cx, cy)
+  ctx.rotate((degrees * Math.PI) / 180)
+  ctx.scale(size / 21, size / 21)
+  ctx.fillStyle = color
+  ctx.fill(
+    new Path2D('M9 4V2L1-3v-5.5C1-9.33.33-10-.5-10S-2-9.33-2-8.5V-3l-8 5v2l8-2.5V7l-2 1.5V10l3.5-1L3 10V8.5L1 7V1.5Z'),
+  )
+  ctx.restore()
+}
+
+function drawBullseye(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string) {
+  ctx.save()
+  ctx.shadowColor = 'rgba(0,0,0,0.35)'
+  ctx.shadowBlur = r * 0.7
+  circle(ctx, x, y, r, 'rgba(255,255,255,0.9)')
   ctx.shadowColor = 'transparent'
   ctx.lineWidth = Math.max(2, r * 0.32)
   ctx.strokeStyle = color
   ctx.beginPath()
   ctx.arc(x, y, r * 0.62, 0, Math.PI * 2)
   ctx.stroke()
-  ctx.fillStyle = color
-  ctx.beginPath()
-  ctx.arc(x, y, r * 0.2, 0, Math.PI * 2)
-  ctx.fill()
+  circle(ctx, x, y, r * 0.2, color)
+  ctx.restore()
+}
+
+function drawPlaneDisc(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, degrees: number) {
+  ctx.save()
+  ctx.shadowColor = 'rgba(0,0,0,0.35)'
+  ctx.shadowBlur = r * 0.7
+  circle(ctx, x, y, r, '#ffffff')
+  ctx.shadowColor = 'transparent'
+  drawPlane(ctx, [x, y], r * 1.45, '#263238', degrees + 90)
   ctx.restore()
 }
 
 function drawPin(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {
-  ctx.save()
-  ctx.shadowColor = 'rgba(0,0,0,0.35)'
-  ctx.shadowBlur = r * 0.6
-  ctx.fillStyle = '#e53935'
   const path = new Path2D()
   path.moveTo(x, y)
   path.bezierCurveTo(x - r * 0.9, y - r * 1.1, x - r * 0.95, y - r * 2.2, x, y - r * 2.2)
   path.bezierCurveTo(x + r * 0.95, y - r * 2.2, x + r * 0.9, y - r * 1.1, x, y)
-  path.closePath()
+  ctx.save()
+  ctx.shadowColor = 'rgba(0,0,0,0.35)'
+  ctx.shadowBlur = r * 0.6
+  ctx.fillStyle = '#e53935'
   ctx.fill(path)
   ctx.shadowColor = 'transparent'
   ctx.lineWidth = Math.max(1.2, r * 0.18)
   ctx.strokeStyle = '#ffffff'
   ctx.stroke(path)
-  ctx.fillStyle = '#ffffff'
-  ctx.beginPath()
-  ctx.arc(x, y - r * 1.45, r * 0.32, 0, Math.PI * 2)
-  ctx.fill()
+  circle(ctx, x, y - r * 1.45, r * 0.32, '#ffffff')
   ctx.restore()
 }
 
-function drawPushpin(ctx: CanvasRenderingContext2D, cx: number, bottomY: number, size: number) {
-  ctx.save()
-  const needleTop = bottomY - size * 0.55
-  ctx.strokeStyle = '#cfd8dc'
-  ctx.lineWidth = Math.max(1.2, size * 0.11)
-  ctx.lineCap = 'round'
-  ctx.beginPath()
-  ctx.moveTo(cx, needleTop)
-  ctx.lineTo(cx, bottomY)
-  ctx.stroke()
-  ctx.fillStyle = '#e53935'
-  ctx.shadowColor = 'rgba(0,0,0,0.3)'
-  ctx.shadowBlur = size * 0.18
-  ctx.beginPath()
-  ctx.arc(cx, bottomY - size * 0.72, size * 0.28, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.restore()
-}
-
-function drawText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  style: OverlayStyle,
-  size: number,
-  alpha = 1,
-  bold = true,
-) {
-  const lum = luminance(style.textColor)
-  ctx.save()
-  ctx.font = `${bold ? 700 : 400} ${size}px ${fontFamily(style.font)}`
-  ctx.fillStyle = withAlpha(style.textColor, alpha)
-  ctx.shadowColor = lum < 0.25 ? 'rgba(255,255,255,0.48)' : 'rgba(0,0,0,0.7)'
-  ctx.shadowBlur = size * 0.28
-  ctx.shadowOffsetY = size * 0.045
-  ctx.textBaseline = 'alphabetic'
-  ctx.fillText(text, x, y)
-  ctx.restore()
-}
-
-function fontFamily(key: string): string {
-  switch (key) {
-    case 'barlow':
-      return '"Barlow", system-ui, sans-serif'
-    case 'jetbrains-mono':
-      return '"JetBrains Mono", ui-monospace, monospace'
-    case 'dm-sans':
-      return '"DM Sans", system-ui, sans-serif'
-    case 'kaisei-tokumin':
-      return '"Kaisei Tokumin", serif'
-    case 'noto-sans-jp':
-      return '"Noto Sans JP", system-ui, sans-serif'
-    case 'noto-serif-jp':
-      return '"Noto Serif JP", serif'
-    case 'artemis':
-      return '"Artemis Inter", "Outfit", system-ui, sans-serif'
-    case 'default':
-      return 'system-ui, sans-serif'
-    default:
-      return '"Outfit", system-ui, sans-serif'
-  }
-}
-
-function withAlpha(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '')
-  if (clean.length !== 6) return hex
-  const r = parseInt(clean.slice(0, 2), 16)
-  const g = parseInt(clean.slice(2, 4), 16)
-  const b = parseInt(clean.slice(4, 6), 16)
-  return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, alpha))})`
-}
-
-function luminance(hex: string): number {
-  const clean = hex.replace('#', '')
-  if (clean.length !== 6) return 1
-  const r = parseInt(clean.slice(0, 2), 16) / 255
-  const g = parseInt(clean.slice(2, 4), 16) / 255
-  const b = parseInt(clean.slice(4, 6), 16) / 255
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-const SCALE_MIN = 0.5
-const SCALE_MAX = 2.5
-
-function clampScale(value: number): number {
-  return clampFinite(value, SCALE_MIN, SCALE_MAX, 1)
-}
-
-function clampFinite(value: number, min: number, max: number, fallback: number): number {
-  if (!Number.isFinite(value)) return fallback
-  return Math.min(max, Math.max(min, value))
-}
-
-/** Resolves the global and per-element percentage controls into canvas units. */
-export function overlayUnits(style: OverlayStyle, unit: number) {
-  const master = unit * clampScale(style.textScale)
-  return {
-    master,
-    title: master * clampScale(style.titleScale),
-    subtitle: master * clampScale(style.subtitleScale),
-    location: master * clampScale(style.locationScale),
-    date: master * clampScale(style.dateScale),
-  }
-}
-
-export function buildRows(
-  ctx: CanvasRenderingContext2D,
-  info: TransportInfo,
-  style: OverlayStyle,
-  unit: number,
-  W: number,
-): Row[] {
-  const rows: Row[] = []
-  const { title: titleU, subtitle: subU, location: locU, date: dateU } = overlayUnits(style, unit)
-  const measure = (text: string, size: number, bold = true) => {
-    ctx.save()
-    ctx.font = `${bold ? 700 : 400} ${size}px ${fontFamily(style.font)}`
-    const width = ctx.measureText(text).width
-    ctx.restore()
-    return width
-  }
-
-  if (info.mode === 'AIRPLANE') {
-    const code = `${info.airlineCode.trim()} ${info.flightNumber.trim()}`.trim()
-    if (code || info.registrationNumber) {
-      if (code && info.registrationNumber) {
-        const rowU = Math.max(titleU, subU)
-        const p = measure(code, 46 * titleU)
-        const s = measure(info.registrationNumber, 39 * subU)
-        rows.push({
-          kind: 'dual',
-          primary: code,
-          secondary: info.registrationNumber,
-          primarySize: 46 * titleU,
-          secondarySize: 39 * subU,
-          gap: 12 * rowU,
-          width: p + 12 * rowU + s,
-          height: 54 * rowU,
-        })
-      } else if (code) {
-        rows.push({
-          kind: 'simple',
-          text: code,
-          size: 46 * titleU,
-          alpha: 1,
-          width: measure(code, 46 * titleU),
-          height: 54 * titleU,
-        })
-      } else {
-        const text = info.registrationNumber
-        rows.push({
-          kind: 'simple',
-          text,
-          size: 39 * subU,
-          alpha: 1,
-          width: measure(text, 39 * subU),
-          height: 52 * subU,
-        })
-      }
-    }
-    const dep = info.departureAirportCode.trim().toUpperCase()
-    const arr = info.arrivalAirportCode.trim().toUpperCase()
-    if (dep && arr) {
-      const size = 52 * titleU
-      const iconSize = 42 * titleU
-      const gap = 15 * titleU
-      const w = measure(dep, size) + gap + iconSize + gap + measure(arr, size)
-      rows.push({ kind: 'iata', dep, arr, size, iconSize, gap, unit: titleU, width: w, height: 62 * titleU })
-    } else if (dep || arr) {
-      const only = dep || arr
-      const size = 52 * titleU
-      rows.push({
-        kind: 'simple',
-        text: only,
-        size,
-        alpha: 1,
-        width: measure(only, size),
-        height: 62 * titleU,
-      })
-    }
-    if (info.departureAirportName.trim()) {
-      const text = info.departureAirportName.trim()
-      rows.push({
-        kind: 'airport',
-        name: text,
-        withPlane: false,
-        size: 24 * subU,
-        unit: subU,
-        width: measure(text, 24 * subU, false),
-        height: 30 * subU,
-      })
-    }
-    if (info.arrivalAirportName.trim()) {
-      const text = info.arrivalAirportName.trim()
-      rows.push({
-        kind: 'airport',
-        name: text,
-        withPlane: true,
-        size: 24 * subU,
-        unit: subU,
-        width: measure(text, 24 * subU, false) + 28 * subU,
-        height: 32 * subU,
-      })
-    }
-  } else if (info.mode === 'TRAIN') {
-    if (info.railwayLineName.trim()) {
-      const text = info.railwayLineName.trim()
-      rows.push({
-        kind: 'simple',
-        text,
-        size: 46 * titleU,
-        alpha: 1,
-        width: measure(text, 46 * titleU),
-        height: 54 * titleU,
-      })
-    }
-    const name = info.trainName.trim()
-    const model = info.vehicleModel.trim()
-    if (name || model) {
-      if (name && model) {
-        const p = measure(name, 45 * subU)
-        const s = measure(model, 39 * subU)
-        rows.push({
-          kind: 'dual',
-          primary: name,
-          secondary: model,
-          primarySize: 45 * subU,
-          secondarySize: 39 * subU,
-          gap: 12 * subU,
-          width: p + 12 * subU + s,
-          height: 52 * subU,
-        })
-      } else {
-        const text = name || model
-        rows.push({
-          kind: 'simple',
-          text,
-          size: 45 * subU,
-          alpha: 1,
-          width: measure(text, 45 * subU),
-          height: 52 * subU,
-        })
-      }
-    }
-    addArrowRow(rows, info.departureStationName, info.arrivalStationName, subU, measure, 46 * subU, W)
-  } else if (info.mode === 'OTHER') {
-    if (info.transportName.trim()) {
-      const text = info.transportName.trim()
-      rows.push({
-        kind: 'simple',
-        text,
-        size: 46 * titleU,
-        alpha: 1,
-        width: measure(text, 46 * titleU),
-        height: 54 * titleU,
-      })
-    }
-    addArrowRow(rows, info.departurePlaceName, info.destinationPlaceName, subU, measure, 46 * subU, W)
-  } else {
-    const lines = [info.spotLine1, info.spotLine2, info.spotLine3]
-    let rendered = 0
-    for (const raw of lines) {
-      const text = raw.trim()
-      if (!text) continue
-      const first = rendered === 0
-      const lineU = first ? titleU : subU
-      rendered += 1
-      rows.push({
-        kind: 'simple',
-        text,
-        size: 48 * lineU,
-        alpha: 1,
-        width: measure(text, 48 * lineU),
-        height: 56 * lineU,
-      })
-    }
-  }
-
-  const locationText =
-    info.locationDisplayMode === 'NONE'
-      ? null
-      : info.locationDisplayMode === 'COORDINATES'
-        ? info.photoLat != null && info.photoLon != null
-          ? formatLatLon(info.photoLat, info.photoLon, 5)
-          : null
-        : info.photoLocationName.trim() ||
-          (info.photoLat != null && info.photoLon != null
-            ? formatLatLon(info.photoLat, info.photoLon, 5)
-            : '')
-  if (locationText) {
-    const size = 28 * locU
-    const pinSize = 26 * locU
-    rows.push({
-      kind: 'location',
-      text: locationText,
-      size,
-      pinSize,
-      unit: locU,
-      width: pinSize + 8 * locU + measure(locationText, size),
-      height: 38 * locU,
-    })
-  }
-
-  if (info.dateTimeDisplayMode !== 'NONE') {
-    const text =
-      info.dateTimeDisplayMode === 'DATE_AND_TIME'
-        ? `${String(info.year).padStart(4, '0')}/${String(info.month).padStart(2, '0')}/${String(info.day).padStart(2, '0')} ${String(info.hour).padStart(2, '0')}:${String(info.minute).padStart(2, '0')}`
-        : `${String(info.year).padStart(4, '0')}/${String(info.month).padStart(2, '0')}/${String(info.day).padStart(2, '0')}`
-    rows.push({
-      kind: 'simple',
-      text,
-      size: 25 * dateU,
-      alpha: 0.82,
-      width: measure(text, 25 * dateU),
-      height: 34 * dateU,
-    })
-  }
-
-  return rows
-}
-
-function addArrowRow(
-  rows: Row[],
-  depRaw: string,
-  arrRaw: string,
-  u: number,
-  measure: (text: string, size: number, bold?: boolean) => number,
-  size: number,
-  W: number,
-) {
-  const dep = depRaw.trim()
-  const arr = arrRaw.trim()
-  if (!dep && !arr) return
-  const arrowWidth = 34 * u
-  const gap = 12 * u
-  if (!dep || !arr) {
-    const text = dep || arr
-    rows.push({ kind: 'simple', text, size, alpha: 1, width: measure(text, size), height: 54 * u })
-    return
-  }
-  const singleWidth = measure(dep, size) + gap + arrowWidth + gap + measure(arr, size)
-  if (singleWidth > W * 0.5) {
-    rows.push({ kind: 'simple', text: dep, size, alpha: 1, width: measure(dep, size), height: 52 * u })
-    rows.push({
-      kind: 'arrow',
-      left: null,
-      right: arr,
-      size,
-      arrowWidth,
-      gap,
-      unit: u,
-      width: arrowWidth + gap + measure(arr, size),
-      height: 54 * u,
-    })
-    return
-  }
-  rows.push({
-    kind: 'arrow',
-    left: dep,
-    right: arr,
-    size,
-    arrowWidth,
-    gap,
-    unit: u,
-    width: singleWidth,
-    height: 54 * u,
-  })
-}
-
-function drawRows(
-  ctx: CanvasRenderingContext2D,
-  rows: Row[],
-  left: number,
-  top: number,
-  alignRight: boolean,
-  style: OverlayStyle,
-  blockWidth: number,
-) {
-  let y = top
-  for (const row of rows) {
-    const rowLeft = alignRight ? left + blockWidth - row.width : left
-    const baseline = y + row.height * 0.78
-    if (row.kind === 'simple') {
-      drawText(ctx, row.text, rowLeft, baseline, style, row.size, row.alpha)
-    } else if (row.kind === 'dual') {
-      drawText(ctx, row.primary, rowLeft, baseline, style, row.primarySize)
-      const x = rowLeft + measureCtx(ctx, row.primary, style, row.primarySize) + row.gap
-      drawText(ctx, row.secondary, x, baseline, style, row.secondarySize, 0.92)
-    } else if (row.kind === 'iata') {
-      drawText(ctx, row.dep, rowLeft, baseline, style, row.size)
-      const depW = measureCtx(ctx, row.dep, style, row.size)
-      const iconCx = rowLeft + depW + row.gap + row.iconSize * 0.5
-      drawPlaneGlyph(ctx, iconCx, baseline - row.iconSize * 0.4, row.iconSize, style.textColor, 'rgba(0,0,0,0.5)', row.unit, 90)
-      const arrX = rowLeft + depW + row.gap * 2 + row.iconSize
-      drawText(ctx, row.arr, arrX, baseline, style, row.size)
-    } else if (row.kind === 'arrow') {
-      let x = rowLeft
-      if (row.left) {
-        drawText(ctx, row.left, x, baseline, style, row.size)
-        x += measureCtx(ctx, row.left, style, row.size) + row.gap
-      }
-      const cy = baseline - row.size * 0.35
-      const rightX = x + row.arrowWidth
-      const head = row.arrowWidth * 0.34
-      ctx.save()
-      ctx.strokeStyle = style.textColor
-      ctx.lineWidth = Math.max(2, 4.4 * row.unit)
-      ctx.lineCap = 'round'
-      ctx.lineJoin = 'round'
-      ctx.shadowColor = luminance(style.textColor) < 0.25 ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.6)'
-      ctx.shadowBlur = 6 * row.unit
+function drawSpan(ctx: CanvasRenderingContext2D, style: OverlayStyle, span: Span, x: number, baseline: number) {
+  const color = style.textColor
+  switch (span.kind) {
+    case 'text':
+      ctx.font = font(style, span.size, span.bold)
+      ctx.fillStyle = withAlpha(color, span.alpha)
+      ctx.shadowBlur = span.size * 0.28
+      ctx.shadowOffsetY = span.size * 0.045
+      ctx.fillText(span.text, x, baseline)
+      return
+    case 'plane':
+      drawPlane(ctx, [x + span.size / 2, baseline - span.size * 0.4], span.size, color)
+      return
+    case 'arrow': {
+      const y = baseline - span.size * 0.45
+      const head = span.size * 0.34
+      ctx.strokeStyle = color
+      ctx.lineWidth = Math.max(2, span.size * 0.13)
       ctx.beginPath()
-      ctx.moveTo(x, cy)
-      ctx.lineTo(rightX - row.arrowWidth * 0.08, cy)
-      ctx.moveTo(rightX - head, cy - head * 0.78)
-      ctx.lineTo(rightX, cy)
-      ctx.lineTo(rightX - head, cy + head * 0.78)
+      ctx.moveTo(x, y)
+      ctx.lineTo(x + span.size * 0.92, y)
+      ctx.moveTo(x + span.size - head, y - head * 0.78)
+      ctx.lineTo(x + span.size, y)
+      ctx.lineTo(x + span.size - head, y + head * 0.78)
       ctx.stroke()
-      ctx.restore()
-      x += row.arrowWidth + row.gap
-      drawText(ctx, row.right, x, baseline, style, row.size)
-    } else if (row.kind === 'airport') {
-      if (row.withPlane) {
-        const small = 19 * row.unit
-        drawPlaneGlyph(ctx, rowLeft + small * 0.5, baseline - small * 0.42, small, style.textColor, 'rgba(0,0,0,0.45)', row.unit * 0.6, 90)
-        drawText(ctx, row.name, rowLeft + 28 * row.unit, baseline, style, row.size, 0.88, false)
-      } else {
-        drawText(ctx, row.name, rowLeft, baseline, style, row.size, 0.88, false)
-      }
-    } else if (row.kind === 'location') {
-      drawPushpin(ctx, rowLeft + row.pinSize * 0.45, baseline + 2 * row.unit, row.pinSize)
-      drawText(ctx, row.text, rowLeft + row.pinSize + 8 * row.unit, baseline, style, row.size, 1)
+      return
     }
-    y += row.height
+    case 'pin': {
+      const cx = x + span.size * 0.45
+      ctx.strokeStyle = '#cfd8dc'
+      ctx.lineWidth = Math.max(1.2, span.size * 0.11)
+      ctx.beginPath()
+      const bottom = baseline + span.size * 0.077
+      ctx.moveTo(cx, bottom - span.size * 0.55)
+      ctx.lineTo(cx, bottom)
+      ctx.stroke()
+      circle(ctx, cx, bottom - span.size * 0.72, span.size * 0.28, '#e53935')
+      return
+    }
+    case 'gap':
+      return
   }
 }
 
-function measureCtx(ctx: CanvasRenderingContext2D, text: string, style: OverlayStyle, size: number): number {
-  ctx.save()
-  ctx.font = `700 ${size}px ${fontFamily(style.font)}`
-  const w = ctx.measureText(text).width
-  ctx.restore()
-  return w
+// ---------------------------------------------------------------------------
+// Map
+
+const MERCATOR_MAX = 85.05112878
+const RAD = Math.PI / 180
+const mercatorY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (clamp(lat, -MERCATOR_MAX, MERCATOR_MAX) * RAD) / 2))
+const normalizeLon = (lon: number, center: number) => lon - 360 * Math.round((lon - center) / 360)
+const around = ({ lon, lat }: Coord, lonSpan: number, latSpan: number): Bounds => ({
+  minLon: lon - lonSpan / 2,
+  maxLon: lon + lonSpan / 2,
+  minLat: lat - latSpan / 2,
+  maxLat: lat + latSpan / 2,
+})
+/** Widens a degenerate span to [half] on each side of its middle. */
+const widen = (min: number, max: number, half: number): [number, number] =>
+  max - min < 0.01 ? [(min + max) / 2 - half, (min + max) / 2 + half] : [min, max]
+const toCoords = (ring: Ring): Coord[] => ring.map(([lon, lat]) => ({ lon, lat }))
+
+type Region = 'japan' | 'us' | 'world'
+
+interface MapView {
+  points: Coord[]
+  start: Coord | null
+  end: Coord | null
+  region: Region
+  /** Padded geographic frame in degrees (longitudes continuous around the first point). */
+  frame: Bounds
 }
 
-interface MapRenderResult {
-  rect: BoundsRect
+function focusPoints(info: TransportInfo): Coord[] {
+  const ends = endpoints(info)
+  const [from, to] = [ends?.from.coord ?? null, ends?.to.coord ?? null]
+  if (info.mode === 'AIRPLANE' && from && to) return greatCircle(from, to, 64)
+  const route = info.mode === 'SPOT' ? [] : info.route.flat()
+  const arcTop = from && to && !route.length ? [{ lon: (from.lon + to.lon) / 2, lat: Math.max(from.lat, to.lat) + 0.18 }] : []
+  const points = [...route, from, to, ...arcTop].filter((p): p is Coord => p != null)
+  return points.length || !info.photo.coord ? points : [info.photo.coord]
 }
 
-function renderMap(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  info: TransportInfo,
-  style: OverlayStyle,
-  datasets: MapDatasets,
-  rasterScale = 1,
-): MapRenderResult | null {
+/** Frames a lone point by its prefecture / state, or a fixed window elsewhere. */
+function singlePointBounds(point: Coord, datasets: MapDatasets): Bounds {
+  if (isInUs(point)) {
+    const state = findEnclosingRing(point, datasets.usStates)
+    return state ? { ...ringBounds(state) } : around(point, 8, 6)
+  }
+  const prefecture = isInJapan(point) ? findEnclosingRing(point, datasets.japanPrefectures) : null
+  if (!prefecture) return isInJapan(point) ? around(point, 3, 2.4) : around(point, 4, 3.2)
+  const b = ringBounds(prefecture)
+  const center = { lon: (b.minLon + b.maxLon) / 2, lat: (b.minLat + b.maxLat) / 2 }
+  return around(center, Math.max(b.maxLon - b.minLon, 1.6), Math.max(b.maxLat - b.minLat, 0.84))
+}
+
+function regionOf(points: Coord[], datasets: MapDatasets): Region {
+  if (points.every((p) => findEnclosingRing(p, datasets.japanPrefectures))) return 'japan'
+  return points.every((p) => findEnclosingRing(p, datasets.usStates)) ? 'us' : 'world'
+}
+
+function mapView(info: TransportInfo, datasets: MapDatasets): MapView | null {
   const points = focusPoints(info)
-  if (!points.length) return null
-  const start = info.mode === 'SPOT' ? null : startCoord(info)
-  const end = info.mode === 'SPOT' ? null : endCoord(info)
-  const rawCur = currentGpsCoord(info)
-
+  const first = points[0]
+  if (!first) return null
+  const ends = info.mode === 'SPOT' ? null : endpoints(info)
   const anchors = mapAnchorPoints(info)
-  const selectionPoints = anchors.length ? anchors : points
-  const allJapan = selectionPoints.every(
-    (p) => findEnclosingRing(p.lon, p.lat, datasets.japanPrefectures) != null,
-  )
-  const allUs = selectionPoints.every(
-    (p) => findEnclosingRing(p.lon, p.lat, datasets.usStates) != null,
-  )
-  const primary = allJapan ? datasets.japanCoast : allUs ? datasets.usStates : datasets.world
-  const borders = allJapan ? datasets.japanPrefectures : []
-  const water = allJapan ? datasets.japanWater : []
-  // Japan's coast + prefectures are drawn on their own; drawing the coarse world
-  // underneath ghosts neighboring coastlines at small scales.
-  const context = allJapan ? [] : []
-
-  const centerRef = points[0].lon
-  let minLon = Infinity
-  let maxLon = -Infinity
-  let minLat = Infinity
-  let maxLat = -Infinity
-  for (const point of points) {
-    const lon = normalizeLon(point.lon, centerRef)
-    if (lon < minLon) minLon = lon
-    if (lon > maxLon) maxLon = lon
-    if (point.lat < minLat) minLat = point.lat
-    if (point.lat > maxLat) maxLat = point.lat
+  const raw =
+    points.length === 1
+      ? singlePointBounds(first, datasets)
+      : {
+          minLon: Math.min(...points.map((p) => normalizeLon(p.lon, first.lon))),
+          maxLon: Math.max(...points.map((p) => normalizeLon(p.lon, first.lon))),
+          minLat: Math.min(...points.map((p) => p.lat)),
+          maxLat: Math.max(...points.map((p) => p.lat)),
+        }
+  const [minLon, maxLon] = widen(normalizeLon(raw.minLon, first.lon), normalizeLon(raw.maxLon, first.lon), 0.5)
+  const [minLat, maxLat] = widen(raw.minLat, raw.maxLat, 0.4)
+  const padX = (maxLon - minLon) * 0.24
+  const padY = maxLat - minLat
+  return {
+    points,
+    start: ends?.from.coord ?? null,
+    end: ends?.to.coord ?? null,
+    region: regionOf(anchors.length ? anchors : points, datasets),
+    frame: {
+      minLon: minLon - padX,
+      maxLon: maxLon + padX,
+      minLat: minLat - padY * 0.24,
+      maxLat: maxLat + padY * (info.mode === 'AIRPLANE' ? 0.3 : 0.24),
+    },
   }
+}
 
-  if (points.length === 1) {
-    const b = singlePointBounds(points[0], datasets)
-    if (b) {
-      minLon = normalizeLon(b.minLon, centerRef)
-      maxLon = normalizeLon(b.maxLon, centerRef)
-      minLat = b.minLat
-      maxLat = b.maxLat
+interface Frame {
+  width: number
+  height: number
+  margin: number
+  minBound: number
+}
+
+/** Box position: the free centre (clamped inside the canvas) or the chosen corner. */
+function place(placement: Placement, frame: Frame, w: number, h: number): { x: number; y: number } {
+  const { width, height, margin, minBound } = frame
+  if (placement.free) {
+    return {
+      x: clamp(placement.free.x * width - w / 2, minBound, Math.max(minBound, width - w - minBound)),
+      y: clamp(placement.free.y * height - h / 2, minBound, Math.max(minBound, height - h - minBound)),
     }
   }
-
-  if (maxLon - minLon < 0.01) {
-    const mid = (minLon + maxLon) / 2
-    minLon = mid - 0.5
-    maxLon = mid + 0.5
+  return {
+    x: placement.corner.endsWith('LEFT') ? margin : Math.max(0, width - margin - w),
+    y: placement.corner.startsWith('TOP') ? margin : Math.max(0, height - margin - h),
   }
-  if (maxLat - minLat < 0.01) {
-    const mid = (minLat + maxLat) / 2
-    minLat = mid - 0.4
-    maxLat = mid + 0.4
-  }
+}
 
-  const padX = (maxLon - minLon) * 0.24
-  const padTop = (maxLat - minLat) * (info.mode === 'AIRPLANE' ? 0.3 : 0.24)
-  const padBottom = (maxLat - minLat) * 0.24
-  minLon -= padX
-  maxLon += padX
-  minLat -= padBottom
-  maxLat += padTop
+interface Projection {
+  rect: Rect
+  spanX: number
+  project: (p: Coord) => [number, number]
+  /** Rings outside the view or smaller than a pixel are skipped. */
+  visible: (ring: Ring) => boolean
+}
 
-  const centerLon = (minLon + maxLon) / 2
-  const toRad = Math.PI / 180
-  const minX = minLon * toRad
-  const maxX = maxLon * toRad
-  const minY = mercatorY(minLat)
-  const maxY = mercatorY(maxLat)
-  const centerXProj = (minX + maxX) / 2
-  const centerY = (minY + maxY) / 2
-  const spanX = Math.max(0.008, maxX - minX)
-  const spanY = Math.max(0.008, maxY - minY)
+function projection(input: OverlayInput, view: MapView, rasterScale: number): Projection {
+  const { width, height, style } = input
+  const { frame } = view
+  const centerLon = (frame.minLon + frame.maxLon) / 2
+  const spanX = Math.max(0.008, (frame.maxLon - frame.minLon) * RAD)
+  const spanY = Math.max(0.008, mercatorY(frame.maxLat) - mercatorY(frame.minLat))
+  const centerY = (mercatorY(frame.maxLat) + mercatorY(frame.minLat)) / 2
 
   const landscape = width > height
-  const minBound = 0.03 * width * 0.4
-  const scale = clampFinite(style.mapBoxScale, 0.5, 2.5, 1)
-  const maxW = Math.min(
-    ((landscape ? 0.33 : 0.45) * width * (landscape ? 0.85 : 1)) * scale,
-    width - minBound * 2,
-  )
-  const maxH = Math.min(
-    ((landscape ? 0.45 : 0.33) * height * (landscape ? 0.85 : 1)) * scale,
-    height - minBound * 2,
-  )
+  const minBound = 0.012 * width
+  const boxScale = scale(style.map.scale)
+  const maxW = Math.min((landscape ? 0.33 * 0.85 : 0.45) * width * boxScale, width - minBound * 2)
+  const maxH = Math.min((landscape ? 0.45 * 0.85 : 0.33) * height * boxScale, height - minBound * 2)
   const aspect = Math.max(spanX / spanY, 0.85)
-  let boxW = maxW
-  let boxH = boxW / aspect
-  if (boxH > maxH) {
-    boxH = maxH
-    boxW = boxH * aspect
+  const single = view.points.length === 1
+  const fitH = Math.min(maxW, maxH * aspect) / aspect
+  const boxH = single ? Math.max(fitH, 0.45 * maxH) : fitH
+  const boxW = single ? Math.min(Math.max(fitH * aspect, boxH * 0.85), maxW) : fitH * aspect
+  const margin = 0.03 * width * (landscape ? 0.85 : 1)
+  const rect = { ...place(style.map, { width, height, margin, minBound }, boxW, boxH), width: boxW, height: boxH }
+
+  const zoom = clamp(style.zoom, 0.5, 5, 1)
+  const fit = Math.min(boxW / spanX, boxH / spanY) * zoom
+  const panLon = (style.pan.x * spanX) / zoom
+  const project = (p: Coord): [number, number] => [
+    rect.x + boxW / 2 + ((normalizeLon(p.lon, centerLon) - centerLon) * RAD + panLon) * fit,
+    rect.y + boxH / 2 - (mercatorY(p.lat) - centerY + (style.pan.y * spanY) / zoom) * fit,
+  ]
+  const viewLon = centerLon - panLon / RAD
+  const cull = (spanX / zoom / RAD) * 1.25 + 6
+  const minPixels = 1.2 / Math.max(0.25, rasterScale)
+  const visible = (ring: Ring) => {
+    const b = ringBounds(ring)
+    if (normalizeLon(b.maxLon, viewLon) < viewLon - cull || normalizeLon(b.minLon, viewLon) > viewLon + cull) return false
+    const [x1, y1] = project({ lon: b.minLon, lat: b.minLat })
+    const [x2, y2] = project({ lon: b.maxLon, lat: b.maxLat })
+    return Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1)) >= minPixels
   }
-  if (points.length === 1) {
-    boxH = Math.max(boxH, 0.45 * maxH)
-    boxW = Math.min(Math.max(boxW, boxH * 0.85), maxW)
+  return { rect, spanX: spanX / zoom, project, visible }
+}
+
+/** Adds a polyline, breaking at antimeridian jumps and skipping steps shorter than [minStep]. */
+function trace(path: Path2D, coords: Coord[], { project, rect }: Projection, minStep: number) {
+  let last: [number, number] | null = null
+  for (const coord of coords) {
+    const [x, y] = project(coord)
+    const jump = !last || Math.abs(x - last[0]) > rect.width * 0.5
+    if (!jump && last && Math.hypot(x - last[0], y - last[1]) < minStep) continue
+    if (jump) path.moveTo(x, y)
+    else path.lineTo(x, y)
+    last = [x, y]
   }
+}
 
-  const mapMargin = 0.03 * width * (landscape ? 0.85 : 1)
-  const pos =
-    style.mapFreePos != null
-      ? {
-          left: Math.min(
-            Math.max(style.mapFreePos.x * width - boxW / 2, minBound),
-            Math.max(minBound, width - boxW - minBound),
-          ),
-          top: Math.min(
-            Math.max(style.mapFreePos.y * height - boxH / 2, minBound),
-            Math.max(minBound, height - boxH - minBound),
-          ),
-        }
-      : mapCornerPosition(style.mapCorner, width, height, boxW, boxH, mapMargin)
-  const rect: BoundsRect = { x: pos.left, y: pos.top, width: boxW, height: boxH }
+function strokePath(ctx: CanvasRenderingContext2D, path: Path2D, color: string, lineWidth: number, halo = false) {
+  if (halo) {
+    ctx.strokeStyle = luminance(color) < 0.5 ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.55)'
+    ctx.lineWidth = lineWidth * 1.65
+    ctx.stroke(path)
+  }
+  ctx.strokeStyle = color
+  ctx.lineWidth = lineWidth
+  ctx.stroke(path)
+}
 
-  const zoom = clampFinite(style.mapInternalZoom, 0.5, 5, 1)
-  const fitScale = Math.min(boxW / spanX, boxH / spanY) * zoom
-  const centerX = centerXProj - (style.mapInternalPanX * spanX) / zoom
-  const screenCx = rect.x + rect.width / 2
-  const screenCy = rect.y + rect.height / 2
-  const projectX = (lon: number) =>
-    screenCx + (normalizeLon(lon, centerLon) * toRad - centerX) * fitScale
-  const projectY = (lat: number) =>
-    screenCy -
-    (mercatorY(lat) - centerY + (style.mapInternalPanY * spanY) / zoom) * fitScale
+function drawOutlines(ctx: CanvasRenderingContext2D, input: OverlayInput, view: MapView, proj: Projection, rasterScale: number) {
+  const { datasets, style } = input
+  const w = proj.rect.width
+  const rings = (list: Ring[], color: string, lineWidth: number, halo: boolean) => {
+    const path = new Path2D()
+    for (const ring of list) if (proj.visible(ring)) trace(path, toCoords(ring), proj, 0.6 / Math.max(0.25, rasterScale))
+    strokePath(ctx, path, color, lineWidth, halo)
+  }
+  switch (view.region) {
+    case 'japan':
+      if (proj.spanX / RAD >= 2.5) {
+        rings(datasets.japanPrefectures, withAlpha(style.borderColor, 0.38), Math.max(0.7, 0.0015 * w), false)
+        rings(datasets.japanCoast, style.borderColor, Math.max(1.2, 0.005 * w), true)
+      } else {
+        rings(datasets.japanPrefectures, style.borderColor, Math.max(1.1, 0.004 * w), true)
+      }
+      rings(datasets.japanWater, withAlpha(style.borderColor, 0.75), Math.max(0.9, 0.004 * w), false)
+      return
+    case 'us':
+      rings(datasets.usStates, style.borderColor, Math.max(1.1, 0.005 * w), true)
+      return
+    case 'world':
+      rings(datasets.world, style.borderColor, Math.max(1.1, 0.005 * w), true)
+  }
+}
 
-  const borderColor = style.borderColor
-  const routeColor = style.routeColor
-  const routeStroke = Math.max(2.2, 0.01 * boxW)
-  const markerR = Math.max(6, 0.04 * boxW)
+function drawRoute(ctx: CanvasRenderingContext2D, info: TransportInfo, view: MapView, proj: Projection, color: string) {
+  const width = Math.max(2.2, 0.01 * proj.rect.width)
+  const path = new Path2D()
+  const { start, end } = view
+  if (info.mode !== 'AIRPLANE' && info.mode !== 'SPOT' && info.route.length) {
+    for (const line of info.route) trace(path, line, proj, 0)
+    ctx.globalAlpha = 0.5
+    strokePath(ctx, path, color, width * 1.65)
+    ctx.globalAlpha = 1
+    strokePath(ctx, path, color, width)
+    return
+  }
+  if (!start || !end) return
+  const arc = info.mode === 'AIRPLANE' ? greatCircle(start, end, 96) : [start, { lon: (start.lon + end.lon) / 2, lat: Math.max(start.lat, end.lat) + 0.18 }, end]
+  trace(path, arc, proj, 0)
+  ctx.setLineDash([width * 0.85, width * 2.15])
+  strokePath(ctx, path, withAlpha(color, 0.45), width * 1.6)
+  strokePath(ctx, path, color, width)
+  ctx.setLineDash([])
+}
 
+function drawMarkers(ctx: CanvasRenderingContext2D, input: OverlayInput, view: MapView, { project, rect }: Projection) {
+  const { info, style } = input
+  const r = Math.max(6, 0.04 * rect.width)
+  const photo = info.photo.coord
+  if (!view.start || !view.end) {
+    const [x, y] = project(photo ?? view.points[0] ?? { lon: 0, lat: 0 })
+    drawBullseye(ctx, x, y, r, '#4fc3f7')
+    return
+  }
+  const [sx, sy] = project(view.start)
+  const [ex, ey] = project(view.end)
+  drawBullseye(ctx, ex, ey, r, '#ff7043')
+  if (info.mode === 'AIRPLANE' && style.showOriginPlaneBadge) drawPlaneDisc(ctx, sx, sy, r * 1.25, (Math.atan2(ey - sy, ex - sx) * 180) / Math.PI)
+  else drawBullseye(ctx, sx, sy, r, '#4fc3f7')
+  if (info.mode !== 'AIRPLANE' && photo) {
+    const [px, py] = project(photo)
+    drawPin(ctx, px, py, r * 1.2)
+  }
+}
+
+function renderMap(ctx: CanvasRenderingContext2D, input: OverlayInput, rasterScale: number): Rect | null {
+  const view = mapView(input.info, input.datasets)
+  if (!view) return null
+  const proj = projection(input, view, rasterScale)
+  const { rect } = proj
   ctx.save()
   ctx.beginPath()
-  roundRectPath(ctx, rect.x, rect.y, rect.width, rect.height, Math.min(18, boxW * 0.06))
+  ctx.roundRect(rect.x, rect.y, rect.width, rect.height, Math.min(18, rect.width * 0.06))
   ctx.clip()
-
-  const viewCenterLon = centerLon - (style.mapInternalPanX * spanX / zoom) / toRad
-  const cullHalf = ((spanX / zoom) / toRad) * 1.25 + 6
-  const viewMinLon = viewCenterLon - cullHalf
-  const viewMaxLon = viewCenterLon + cullHalf
-
-  const drawRings = (
-    rings: Ring[],
-    lineWidth: number,
-    color: string,
-    halo: boolean,
-    alpha = 1,
-  ) => {
-    ctx.lineJoin = 'round'
-    ctx.lineCap = 'round'
-    const path = new Path2D()
-    const detail = 1 / Math.max(0.25, rasterScale)
-    for (const ring of rings) {
-      const b = ringBounds(ring)
-      if (!b) continue
-      const ringMin = normalizeLon(b.minLon, viewCenterLon)
-      const ringMax = normalizeLon(b.maxLon, viewCenterLon)
-      if (ringMax < viewMinLon || ringMin > viewMaxLon) continue
-      // Sub-pixel islands and fragments do not affect the watermark, and
-      // dropping sub-pixel segments keeps the small map box at 60fps.
-      const bx1 = projectX(b.minLon)
-      const bx2 = projectX(b.maxLon)
-      const by1 = projectY(b.minLat)
-      const by2 = projectY(b.maxLat)
-      if (Math.max(Math.abs(bx2 - bx1), Math.abs(by2 - by1)) < 1.2 * detail) continue
-      let started = false
-      let prevX = 0
-      let lastX = 0
-      let lastY = 0
-      for (let i = 0; i < ring.length; i++) {
-        const [lon, lat] = ring[i]
-        const x = projectX(lon)
-        const y = projectY(lat)
-        if (!started) {
-          path.moveTo(x, y)
-          started = true
-          lastX = x
-          lastY = y
-        } else if (Math.abs(x - prevX) > rect.width * 0.5) {
-          path.moveTo(x, y)
-          lastX = x
-          lastY = y
-        } else if (Math.hypot(x - lastX, y - lastY) >= 0.6 * detail) {
-          path.lineTo(x, y)
-          lastX = x
-          lastY = y
-        }
-        prevX = x
-      }
-    }
-    if (halo) {
-      ctx.strokeStyle = luminance(color) < 0.5 ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.55)'
-      ctx.lineWidth = lineWidth * 1.65
-      ctx.globalAlpha = alpha
-      ctx.stroke(path)
-    }
-    ctx.strokeStyle = color
-    ctx.lineWidth = lineWidth
-    ctx.globalAlpha = alpha
-    ctx.stroke(path)
-    ctx.globalAlpha = 1
-  }
-
-  if (context.length) {
-    drawRings(context, Math.max(0.8, borderStroke(boxW)), withAlpha(borderColor, 0.5), true, 0.7)
-  }
-  if (allJapan) {
-    const visibleSpanLonDeg = ((spanX / zoom) * 180) / Math.PI
-    if (visibleSpanLonDeg >= 2.5) {
-      drawRings(borders, Math.max(0.7, 0.0015 * boxW), withAlpha(borderColor, 0.38), false)
-      drawRings(primary, Math.max(1.2, 0.005 * boxW), borderColor, true)
-    } else {
-      drawRings(borders, Math.max(1.1, 0.004 * boxW), borderColor, true)
-    }
-    if (water.length) {
-      const path = new Path2D()
-      for (const lake of water) {
-        const b = ringBounds(lake)
-        if (!b) continue
-        const ringMin = normalizeLon(b.minLon, viewCenterLon)
-        const ringMax = normalizeLon(b.maxLon, viewCenterLon)
-        if (ringMax < viewMinLon || ringMin > viewMaxLon) continue
-        for (let i = 0; i < lake.length; i++) {
-          const [lon, lat] = lake[i]
-          const x = projectX(lon)
-          const y = projectY(lat)
-          if (i === 0) path.moveTo(x, y)
-          else path.lineTo(x, y)
-        }
-        path.closePath()
-      }
-      ctx.strokeStyle = withAlpha(borderColor, 0.75)
-      ctx.lineWidth = Math.max(0.9, 0.004 * boxW)
-      ctx.stroke(path)
-    }
-  } else {
-    drawRings(primary, Math.max(1.1, 0.005 * boxW), borderColor, true)
-  }
-
-  // Route
-  const hasGround = info.mode !== 'AIRPLANE' && info.mode !== 'SPOT' && info.routePolylines.length > 0
-  if (hasGround) {
-    ctx.strokeStyle = withAlpha(routeColor, 0.5)
-    ctx.lineWidth = routeStroke * 1.65
-    ctx.lineJoin = 'round'
-    ctx.lineCap = 'round'
-    for (const poly of info.routePolylines) {
-      if (poly.length < 2) continue
-      ctx.beginPath()
-      let prevX = 0
-      poly.forEach((p, i) => {
-        const x = projectX(p.lon)
-        const y = projectY(p.lat)
-        if (i === 0 || Math.abs(x - prevX) > rect.width * 0.5) ctx.moveTo(x, y)
-        else ctx.lineTo(x, y)
-        prevX = x
-      })
-      ctx.stroke()
-    }
-    ctx.strokeStyle = routeColor
-    ctx.lineWidth = routeStroke
-    for (const poly of info.routePolylines) {
-      if (poly.length < 2) continue
-      ctx.beginPath()
-      let prevX = 0
-      poly.forEach((p, i) => {
-        const x = projectX(p.lon)
-        const y = projectY(p.lat)
-        if (i === 0 || Math.abs(x - prevX) > rect.width * 0.5) ctx.moveTo(x, y)
-        else ctx.lineTo(x, y)
-        prevX = x
-      })
-      ctx.stroke()
-    }
-  } else if (start && end) {
-    const arc =
-      info.mode === 'AIRPLANE'
-        ? greatCircle(start.lat, start.lon, end.lat, end.lon, 96)
-        : [
-            start,
-            { lon: (start.lon + end.lon) / 2, lat: Math.max(start.lat, end.lat) + 0.18 },
-            end,
-          ]
-    ctx.beginPath()
-    let arcPrevX = 0
-    arc.forEach((p, i) => {
-      const x = projectX(p.lon)
-      const y = projectY(p.lat)
-      if (i === 0 || Math.abs(x - arcPrevX) > rect.width * 0.5) ctx.moveTo(x, y)
-      else ctx.lineTo(x, y)
-      arcPrevX = x
-    })
-    ctx.setLineDash([routeStroke * 0.85, routeStroke * 2.15])
-    ctx.strokeStyle = withAlpha(routeColor, 0.45)
-    ctx.lineWidth = routeStroke * 1.6
-    ctx.stroke()
-    ctx.strokeStyle = routeColor
-    ctx.lineWidth = routeStroke
-    ctx.stroke()
-    ctx.setLineDash([])
-  }
-
-  // Markers
-  if (info.mode === 'SPOT' || (!start && !end)) {
-    const p = rawCur ?? points[0]
-    drawBullseye(ctx, projectX(p.lon), projectY(p.lat), markerR, '#4fc3f7')
-  } else if (start && end) {
-    const sx = projectX(start.lon)
-    const sy = projectY(start.lat)
-    const ex = projectX(end.lon)
-    const ey = projectY(end.lat)
-    drawBullseye(ctx, ex, ey, markerR, '#ff7043')
-    if (info.mode === 'AIRPLANE') {
-      if (style.showOriginPlaneBadge) {
-        const angle = (Math.atan2(ey - sy, ex - sx) * 180) / Math.PI
-        drawPlaneDisc(ctx, sx, sy, markerR * 1.25, angle)
-      } else {
-        drawBullseye(ctx, sx, sy, markerR, '#4fc3f7')
-      }
-    } else {
-      drawBullseye(ctx, sx, sy, markerR, '#4fc3f7')
-      if (rawCur) drawPin(ctx, projectX(rawCur.lon), projectY(rawCur.lat), markerR * 1.2)
-    }
-  }
-
+  ctx.lineJoin = 'round'
+  ctx.lineCap = 'round'
+  drawOutlines(ctx, input, view, proj, rasterScale)
+  drawRoute(ctx, input.info, view, proj, input.style.routeColor)
+  drawMarkers(ctx, input, view, proj)
   ctx.restore()
-  return { rect }
+  return rect
 }
 
-function borderStroke(boxW: number): number {
-  return Math.max(1.2, 0.005 * boxW)
+function mapLayerKey(input: OverlayInput, rasterScale: number): string {
+  const { width, height, style } = input
+  return JSON.stringify([width, height, rasterScale, style.routeColor, style.borderColor, style.showOriginPlaneBadge, style.map, style.zoom, style.pan])
 }
 
-function roundRectPath(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number,
-) {
-  const radius = Math.min(r, w / 2, h / 2)
-  ctx.moveTo(x + radius, y)
-  ctx.arcTo(x + w, y, x + w, y + h, radius)
-  ctx.arcTo(x + w, y + h, x, y + h, radius)
-  ctx.arcTo(x, y + h, x, y, radius)
-  ctx.arcTo(x, y, x + w, y, radius)
-  ctx.closePath()
-}
-
-export function renderOverlay(options: RenderOptions): OverlayLayout {
-  const { ctx, width, height, info, style, datasets } = options
-  const landscape = width > height
-  const landscapeScale = landscape ? 0.85 : 1
-  const unit = (width / 1000) * landscapeScale
-  const textMargin = 0.05 * width * landscapeScale
-
-  ctx.save()
-  ctx.clearRect(0, 0, width, height)
-  // Keep the expensive map raster separate from text so style/text drags
-  // only need a cheap canvas blit.
-  let map: MapRenderResult | null = null
-  if (style.showMap) {
-    const cache = options.mapLayer
-    const scale = Math.min(1, Math.max(0.25, options.mapScale ?? 1))
-    const rebuild = (targetCache: MapLayerCache) => {
-      const layer = targetCache.canvas ?? document.createElement('canvas')
-      const layerWidth = Math.max(1, Math.round(width * scale))
-      const layerHeight = Math.max(1, Math.round(height * scale))
-      if (layer.width !== layerWidth) layer.width = layerWidth
-      if (layer.height !== layerHeight) layer.height = layerHeight
-      const layerCtx = layer.getContext('2d')
-      if (!layerCtx) return renderMap(ctx, width, height, info, style, datasets)
-      layerCtx.setTransform(scale, 0, 0, scale, 0, 0)
-      layerCtx.clearRect(0, 0, width, height)
-      const result = renderMap(layerCtx, width, height, info, style, datasets, scale)
-      targetCache.canvas = layer
-      targetCache.rect = result?.rect ?? null
-      targetCache.mapInfo = mapInfoKey(info)
-      targetCache.world = datasets.world
-      targetCache.japanCoast = datasets.japanCoast
-      targetCache.japanPrefectures = datasets.japanPrefectures
-      targetCache.japanWater = datasets.japanWater
-      targetCache.usStates = datasets.usStates
-      targetCache.width = width
-      targetCache.height = height
-      targetCache.scale = scale
-      targetCache.wasmReady = wasmReady()
-      targetCache.mapBoxScale = style.mapBoxScale
-      targetCache.mapInternalZoom = style.mapInternalZoom
-      targetCache.mapInternalPanX = style.mapInternalPanX
-      targetCache.mapInternalPanY = style.mapInternalPanY
-      targetCache.mapCorner = style.mapCorner
-      targetCache.mapFreePos = style.mapFreePos
-      targetCache.routeColor = style.routeColor
-      targetCache.borderColor = style.borderColor
-      targetCache.showOriginPlaneBadge = style.showOriginPlaneBadge
-      ctx.drawImage(layer, 0, 0, width, height)
-      return result
-    }
-    if (cache && mapLayerContentValid(cache, width, height, scale, info, style, datasets)) {
-      if (mapTransformMatches(cache, style) || options.forceMapRedraw) {
-        if (mapTransformMatches(cache, style)) {
-          ctx.drawImage(cache.canvas!, 0, 0, width, height)
-          map = cache.rect ? { rect: cache.rect } : null
-        } else {
-          map = rebuild(cache)
-        }
-      } else {
-        const target = transformedMapRect(cache, style, width, height)
-        if (target) {
-          drawTransformedMap(ctx, cache, target, style, width, height)
-          map = { rect: target }
-        } else {
-          map = rebuild(cache)
-        }
-      }
-    } else if (cache) {
-      map = rebuild(cache)
-    } else {
-      map = renderMap(ctx, width, height, info, style, datasets)
-    }
+/** Draws the map through [layer], rebuilding it only when its inputs changed. */
+function drawMap(ctx: CanvasRenderingContext2D, input: OverlayInput, layer: MapLayer | undefined, rasterScale: number) {
+  if (!layer) return renderMap(ctx, input, 1)
+  const key = mapLayerKey(input, rasterScale)
+  if (layer.key !== key || layer.info !== input.info || layer.datasets !== input.datasets) {
+    const { canvas } = layer
+    canvas.width = Math.max(1, Math.round(input.width * rasterScale))
+    canvas.height = Math.max(1, Math.round(input.height * rasterScale))
+    const layerCtx = canvas.getContext('2d')
+    if (!layerCtx) return renderMap(ctx, input, 1)
+    layerCtx.setTransform(rasterScale, 0, 0, rasterScale, 0, 0)
+    Object.assign(layer, { key, info: input.info, datasets: input.datasets, rect: renderMap(layerCtx, input, rasterScale) })
   }
+  ctx.drawImage(layer.canvas, 0, 0, input.width, input.height)
+  return layer.rect
+}
+
+/** Draws text and map; returns their boxes for hit testing. */
+export function renderOverlay(
+  ctx: CanvasRenderingContext2D,
+  input: OverlayInput,
+  layer?: MapLayer,
+  mapRasterScale = 1,
+): OverlayLayout {
+  const { width, height, info, style } = input
+  const landscapeScale = width > height ? 0.85 : 1
+  const unit = (width / 1000) * landscapeScale
+  const margin = 0.05 * width * landscapeScale
+  ctx.clearRect(0, 0, width, height)
+  const map = style.showMap ? drawMap(ctx, input, layer, clamp(mapRasterScale, 0.25, 1)) : null
 
   const rows = buildRows(ctx, info, style, unit, width)
-  if (!rows.length) {
-    ctx.restore()
-    return { textBounds: { x: textMargin, y: textMargin, width: 100, height: 50 }, mapBounds: map?.rect ?? null }
-  }
-  const blockW = Math.max(...rows.map((r) => r.width))
-  const blockH = rows.reduce((sum, r) => sum + r.height, 0)
-  const alignRight = style.textCorner === 'TOP_RIGHT' || style.textCorner === 'BOTTOM_RIGHT'
-  const minBound = textMargin * 0.3
-  let left: number
-  let top: number
-  if (style.textFreePos) {
-    left = Math.min(
-      Math.max(style.textFreePos.x * width - blockW / 2, minBound),
-      Math.max(minBound, width - blockW - minBound),
-    )
-    top = Math.min(
-      Math.max(style.textFreePos.y * height - blockH / 2, minBound),
-      Math.max(minBound, height - blockH - minBound),
-    )
-  } else {
-    left = alignRight ? Math.max(minBound, width - textMargin - blockW) : textMargin
-    top =
-      style.textCorner === 'TOP_LEFT' || style.textCorner === 'TOP_RIGHT'
-        ? textMargin
-        : Math.max(minBound, height - textMargin - blockH)
-  }
+  const widths = rows.map((row) => rowWidth(ctx, style, row))
+  const blockW = Math.max(0, ...widths)
+  const blockH = rows.reduce((sum, row) => sum + row.height, 0)
+  const alignRight = style.text.corner.endsWith('RIGHT')
+  const pos = place(style.text, { width, height, margin, minBound: margin * 0.3 }, blockW, blockH)
 
-  drawRows(ctx, rows, left, top, alignRight, style, blockW)
+  ctx.save()
+  ctx.shadowColor = textShadow(style.textColor)
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  let y = pos.y
+  rows.forEach((row, i) => {
+    let x = alignRight ? pos.x + blockW - (widths[i] ?? 0) : pos.x
+    const baseline = y + row.height * 0.78
+    for (const span of row.spans) {
+      drawSpan(ctx, style, span, x, baseline)
+      x += spanWidth(ctx, style, span)
+    }
+    y += row.height
+  })
   ctx.restore()
-  return {
-    textBounds: { x: left, y: top, width: blockW, height: blockH },
-    mapBounds: map?.rect ?? null,
-  }
+  return { text: { ...pos, width: blockW, height: blockH }, map }
 }
 
-export function hitTest(layout: OverlayLayout, x: number, y: number): 'text' | 'map' | null {
-  const pad = 8
-  const t = layout.textBounds
-  if (x >= t.x - pad && x <= t.x + t.width + pad && y >= t.y - pad && y <= t.y + t.height + pad) {
-    return 'text'
-  }
-  const m = layout.mapBounds
-  if (m && x >= m.x && x <= m.x + m.width && y >= m.y && y <= m.y + m.height) return 'map'
-  return null
+export type Target = 'text' | 'map'
+
+export function hitTest(layout: OverlayLayout, x: number, y: number): Target | null {
+  const inside = (r: Rect, pad: number) => x >= r.x - pad && x <= r.x + r.width + pad && y >= r.y - pad && y <= r.y + r.height + pad
+  if (inside(layout.text, 8)) return 'text'
+  return layout.map && inside(layout.map, 0) ? 'map' : null
 }
 
-export { drawPlaneGlyph, drawBullseye, drawPin }

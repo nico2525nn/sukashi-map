@@ -1,8 +1,36 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
+  "plugins": ["react", "typescript", "oxc", "import", "unicorn"],
+  "categories": { "correctness": "error", "suspicious": "error" },
+  "ignorePatterns": ["src/components/ui/**", "src/generated/**", "dist/**"],
   "rules": {
     "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
+    "react/react-in-jsx-scope": "off",
+    "react/exhaustive-deps": "error",
+    "react/only-export-components": ["error", { "allowConstantExport": true }],
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "typescript/consistent-type-definitions": ["error", "interface"],
+    "typescript/consistent-type-imports": "error",
+    "typescript/no-unsafe-type-assertion": "off",
+    "no-nested-ternary": "error",
+    "max-depth": ["error", 3],
+    "max-params": ["error", 5],
+    "complexity": ["error", 15],
+    "max-lines": ["error", { "max": 650, "skipBlankLines": true, "skipComments": true }],
+    "max-nested-callbacks": ["error", 3],
+    "no-console": ["error", { "allow": ["error"] }],
+    "no-unused-vars": "error",
+    "import/no-cycle": "error",
+    "eqeqeq": ["error", "smart"],
+    "import/no-unassigned-import": ["error", { "allow": ["**/*.css"] }],
+    "react/set-state-in-effect": "off",
+    "react/exhaustive-effect-dependencies": "off",
+    "unicorn/prefer-add-event-listener": "off",
+    "unicorn/no-array-fill-with-reference-type": "off"
+  },
+  "overrides": [
+    { "files": ["src/**/__tests__/**"], "rules": { "max-nested-callbacks": "off", "max-lines": "off" } },
+    { "files": ["scripts/**"], "rules": { "no-console": "off", "max-depth": "off", "complexity": "off" } }
+  ]
 }

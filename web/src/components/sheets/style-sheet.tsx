@@ -2,7 +2,6 @@ import { useState } from 'react'
 import { Check, Pipette, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { SectionCard } from '@/components/section-card'
-import { Segmented } from '@/components/segmented'
 import { SheetShell } from '@/components/sheets/sheet-shell'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,12 +24,21 @@ import { Switch } from '@/components/ui/switch'
 import { useDialogFocusReturn } from '@/hooks/use-dialog-focus'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
-import {
-  COLOR_SWATCHES,
-  CORNER_LABELS,
-  FONT_OPTIONS,
-  type OverlayCorner,
-} from '@/types'
+import { CornerPicker } from '@/components/segmented'
+import { COLOR_SWATCHES, FONTS, withPlacement, type FontKey, type OverlayStyle, type TextRole } from '@/types'
+
+const ROLE_SLIDERS: [TextRole, string][] = [
+  ['title', 'タイトル'],
+  ['subtitle', 'サブタイトル'],
+  ['location', '座標・地名'],
+  ['date', '日付'],
+]
+
+const COLOR_FIELDS: [keyof Pick<OverlayStyle, 'textColor' | 'routeColor' | 'borderColor'>, string][] = [
+  ['textColor', '文字色'],
+  ['routeColor', 'ルート線色'],
+  ['borderColor', '海岸線色'],
+]
 
 export function StyleSheet() {
   const sheet = useUiStore((s) => s.sheet)
@@ -59,14 +67,14 @@ export function StyleSheet() {
           <SectionCard title="フォント">
             <Select
               value={style.font}
-              onValueChange={(value) => updateStyle({ font: value })}
+              onValueChange={(value) => updateStyle({ font: value as FontKey })}
             >
               <SelectTrigger aria-label="フォント" className="w-full rounded-[20px]">
                 <SelectValue placeholder="フォントを選択" />
               </SelectTrigger>
               <SelectContent>
-                {FONT_OPTIONS.map((font) => (
-                  <SelectItem key={font.value} value={font.value}>
+                {Object.entries(FONTS).map(([key, font]) => (
+                  <SelectItem key={key} value={key}>
                     {font.label}
                   </SelectItem>
                 ))}
@@ -75,21 +83,9 @@ export function StyleSheet() {
           </SectionCard>
 
           <SectionCard title="カラー">
-            <ColorField
-              label="文字色"
-              value={style.textColor}
-              onChange={(textColor) => updateStyle({ textColor })}
-            />
-            <ColorField
-              label="ルート線色"
-              value={style.routeColor}
-              onChange={(routeColor) => updateStyle({ routeColor })}
-            />
-            <ColorField
-              label="海岸線色"
-              value={style.borderColor}
-              onChange={(borderColor) => updateStyle({ borderColor })}
-            />
+            {COLOR_FIELDS.map(([key, label]) => (
+              <ColorField key={key} label={label} value={style[key]} onChange={(color) => updateStyle({ [key]: color })} />
+            ))}
           </SectionCard>
 
           <SectionCard title="表示">
@@ -113,84 +109,15 @@ export function StyleSheet() {
 
           <SectionCard title="サイズ（%）・配置">
             <p className="text-sm font-medium">テキストの位置</p>
-            <Segmented
-              ariaLabel="テキストの基準位置"
-              options={(Object.keys(CORNER_LABELS) as OverlayCorner[]).map((corner) => ({
-                value: corner,
-                label: CORNER_LABELS[corner],
-              }))}
-              value={style.textCorner}
-              onValueChange={(corner) =>
-                updateStyle({ textCorner: corner, textFreePos: null })
-              }
-            />
+            <CornerPicker ariaLabel="テキストの基準位置" value={style.text.corner} onChange={(corner) => updateStyle(withPlacement(style, 'text', { corner, free: null }))} />
             <p className="text-sm font-medium">地図の位置</p>
-            <Segmented
-              ariaLabel="地図の基準位置"
-              options={(Object.keys(CORNER_LABELS) as OverlayCorner[]).map((corner) => ({
-                value: corner,
-                label: CORNER_LABELS[corner],
-              }))}
-              value={style.mapCorner}
-              onValueChange={(corner) =>
-                updateStyle({ mapCorner: corner, mapFreePos: null })
-              }
-            />
-            <ScaleSlider
-              label="文字全体"
-              value={style.textScale}
-              min={0.5}
-              max={2.5}
-              percent
-              onChange={(textScale) => updateStyle({ textScale })}
-            />
-            <ScaleSlider
-              label="タイトル"
-              value={style.titleScale}
-              min={0.5}
-              max={2.5}
-              percent
-              onChange={(titleScale) => updateStyle({ titleScale })}
-            />
-            <ScaleSlider
-              label="サブタイトル"
-              value={style.subtitleScale}
-              min={0.5}
-              max={2.5}
-              percent
-              onChange={(subtitleScale) => updateStyle({ subtitleScale })}
-            />
-            <ScaleSlider
-              label="座標・地名"
-              value={style.locationScale}
-              min={0.5}
-              max={2.5}
-              percent
-              onChange={(locationScale) => updateStyle({ locationScale })}
-            />
-            <ScaleSlider
-              label="日付"
-              value={style.dateScale}
-              min={0.5}
-              max={2.5}
-              percent
-              onChange={(dateScale) => updateStyle({ dateScale })}
-            />
-            <ScaleSlider
-              label="地図"
-              value={style.mapBoxScale}
-              min={0.5}
-              max={2.5}
-              percent
-              onChange={(mapBoxScale) => updateStyle({ mapBoxScale })}
-            />
-            <ScaleSlider
-              label="地図内部ズーム"
-              value={style.mapInternalZoom}
-              min={0.5}
-              max={5}
-              onChange={(mapInternalZoom) => updateStyle({ mapInternalZoom })}
-            />
+            <CornerPicker ariaLabel="地図の基準位置" value={style.map.corner} onChange={(corner) => updateStyle(withPlacement(style, 'map', { corner, free: null }))} />
+            <ScaleSlider label="文字全体" value={style.text.scale} max={2.5} onChange={(scale) => updateStyle(withPlacement(style, 'text', { scale }))} />
+            {ROLE_SLIDERS.map(([role, label]) => (
+              <ScaleSlider key={role} label={label} value={style.sizes[role]} max={2.5} onChange={(v) => updateStyle({ sizes: { ...style.sizes, [role]: v } })} />
+            ))}
+            <ScaleSlider label="地図" value={style.map.scale} max={2.5} onChange={(scale) => updateStyle(withPlacement(style, 'map', { scale }))} />
+            <ScaleSlider label="地図内部ズーム" value={style.zoom} max={5} times onChange={(zoom) => updateStyle({ zoom })} />
             <Button variant="outline" className="w-full rounded-[20px]" onClick={resetLayout}>
               <RotateCcw className="size-4" />
               位置・サイズをリセット
@@ -361,38 +288,15 @@ function ColorField({
   )
 }
 
-function ScaleSlider({
-  label,
-  value,
-  min,
-  max,
-  percent = false,
-  onChange,
-}: {
-  label: string
-  value: number
-  min: number
-  max: number
-  percent?: boolean
-  onChange: (value: number) => void
-}) {
+function ScaleSlider({ label, value, max, times = false, onChange }: { label: string; value: number; max: number; times?: boolean; onChange: (value: number) => void }) {
+  const text = times ? `${value.toFixed(2)}×` : `${Math.round(value * 100)}%`
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between text-sm">
         <p className="font-medium">{label}</p>
-        <span className="tabular-nums text-muted-foreground">
-          {percent ? `${Math.round(value * 100)}%` : `${value.toFixed(2)}×`}
-        </span>
+        <span className="text-muted-foreground tabular-nums">{text}</span>
       </div>
-      <Slider
-        aria-label={label}
-        aria-valuetext={percent ? `${Math.round(value * 100)}%` : `${value.toFixed(2)}×`}
-        value={[value]}
-        min={min}
-        max={max}
-        step={0.01}
-        onValueChange={([next]) => onChange(next)}
-      />
+      <Slider aria-label={label} aria-valuetext={text} value={[value]} min={0.5} max={max} step={0.01} onValueChange={([next]) => next != null && onChange(next)} />
     </div>
   )
 }

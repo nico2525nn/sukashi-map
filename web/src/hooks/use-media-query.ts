@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react'
 
 export function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() =>
-    typeof window !== 'undefined' ? window.matchMedia(query).matches : false,
-  )
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
   useEffect(() => {
     const mql = window.matchMedia(query)
     const onChange = () => setMatches(mql.matches)
@@ -14,15 +12,18 @@ export function useMediaQuery(query: string): boolean {
   return matches
 }
 
-export function useIsMobile(): boolean {
-  return useMediaQuery('(max-width: 767px)')
-}
+export const useIsMobile = () => useMediaQuery('(max-width: 767px)')
 
-/** Phones in landscape have very little vertical room for a bottom sheet. */
-export function useIsShortLandscape(): boolean {
-  return useMediaQuery('(max-height: 520px) and (orientation: landscape)')
-}
+/**
+ * Where sheets open: a bottom sheet on phones, a side panel on wider screens,
+ * and a narrow side panel on phones in landscape (too short for a bottom sheet).
+ */
+export type SheetLayout = 'bottom' | 'side' | 'side-compact'
 
-export function useIsCoarsePointer(): boolean {
-  return useMediaQuery('(pointer: coarse)')
+export function useSheetLayout(): SheetLayout {
+  const mobile = useIsMobile()
+  const shortLandscape = useMediaQuery('(max-height: 520px) and (orientation: landscape)')
+  const coarse = useMediaQuery('(pointer: coarse)')
+  if (mobile && !shortLandscape) return 'bottom'
+  return shortLandscape && coarse ? 'side-compact' : 'side'
 }

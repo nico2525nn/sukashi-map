@@ -10,17 +10,17 @@ interface State {
 }
 
 export class ErrorBoundary extends Component<Props, State> {
-  state: State = { hasError: false, message: '' }
+  override state: State = { hasError: false, message: '' }
 
   static getDerivedStateFromError(error: unknown): State {
     return { hasError: true, message: error instanceof Error ? error.message : String(error) }
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
+  override componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('Sukashi Map Web crashed', error, info.componentStack)
   }
 
-  render() {
+  override render() {
     if (!this.state.hasError) return this.props.children
     return (
       <div className="flex min-h-dvh items-center justify-center bg-background p-6">

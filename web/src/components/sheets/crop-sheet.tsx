@@ -8,12 +8,14 @@ import { Label } from '@/components/ui/label'
 import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
 import { useAppStore } from '@/store/app-store'
-import { computeCropRect, effectiveAspect } from '@/lib/export'
+import { drawFramedSource, effectiveAspect } from '@/lib/export'
+import { useMediaElement } from '@/hooks/use-media-element'
 import { useUiStore } from '@/store/ui-store'
 import {
   ASPECT_LABELS,
   type CropAspectPreset,
   type CropFrameSettings,
+  type MediaAsset,
 } from '@/types'
 
 function aspectLabel(preset: CropAspectPreset, landscape: boolean): string {
@@ -60,7 +62,7 @@ export function CropSheet() {
       }
     >
       <div className="space-y-4 pb-4">
-        <CropPreview media={media} draft={draft} />
+        {media && <CropPreview media={media} draft={draft} />}
         <SectionCard title="アスペクト比">
           <div className="grid grid-cols-3 gap-2">
             {(Object.keys(ASPECT_LABELS) as CropAspectPreset[]).map((preset) => (
@@ -97,7 +99,7 @@ export function CropSheet() {
                 min={0.4}
                 max={2.5}
                 step={0.01}
-                onValueChange={([freeAspectRatio]) => update({ freeAspectRatio })}
+                onValueChange={([freeAspectRatio]) => freeAspectRatio != null && update({ freeAspectRatio })}
               />
             </div>
           )}
@@ -115,7 +117,7 @@ export function CropSheet() {
               min={1}
               max={5}
               step={0.01}
-              onValueChange={([cropZoom]) => update({ cropZoom })}
+              onValueChange={([cropZoom]) => cropZoom != null && update({ cropZoom })}
             />
           </div>
           <div className="space-y-2">
@@ -129,7 +131,7 @@ export function CropSheet() {
               min={0}
               max={1}
               step={0.01}
-              onValueChange={([cropCenterX]) => update({ cropCenterX })}
+              onValueChange={([cropCenterX]) => cropCenterX != null && update({ cropCenterX })}
             />
           </div>
           <div className="space-y-2">
@@ -143,7 +145,7 @@ export function CropSheet() {
               min={0}
               max={1}
               step={0.01}
-              onValueChange={([cropCenterY]) => update({ cropCenterY })}
+              onValueChange={([cropCenterY]) => cropCenterY != null && update({ cropCenterY })}
             />
           </div>
         </SectionCard>
@@ -160,7 +162,7 @@ export function CropSheet() {
               min={0}
               max={0.49}
               step={0.01}
-              onValueChange={([frameMarginRatio]) => update({ frameMarginRatio })}
+              onValueChange={([frameMarginRatio]) => frameMarginRatio != null && update({ frameMarginRatio })}
             />
           </div>
           <div className="flex items-center justify-between gap-3">
@@ -192,88 +194,26 @@ export function CropSheet() {
   )
 }
 
-function CropPreview({
-  media,
-  draft,
-}: {
-  media: ReturnType<typeof useAppStore.getState>['media']
-  draft: CropFrameSettings
-}) {
+function CropPreview({ media, draft }: { media: MediaAsset; draft: CropFrameSettings }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const [source, setSource] = useState<HTMLImageElement | HTMLVideoElement | null>(null)
+  const { element } = useMediaElement(media)
 
   useEffect(() => {
-    setSource(null)
-    if (!media) return
-    if (media.type === 'image') {
-      const img = new Image()
-      img.onload = () => setSource(img)
-      img.src = media.url
-      return () => {
-        img.onload = null
-      }
-    }
-    const video = document.createElement('video')
-    video.src = media.url
-    video.muted = true
-    video.playsInline = true
-    video.preload = 'auto'
-    video.onloadeddata = () => {
-      video.currentTime = Math.min(0.1, video.duration || 0)
-      setSource(video)
-    }
-    return () => {
-      video.onloadeddata = null
-      video.removeAttribute('src')
-      video.load()
-    }
-  }, [media])
-
-  useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas || !source) return
-    const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth
-    const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight
-    if (!srcW || !srcH) return
-    const aspect = effectiveAspect(draft, srcW, srcH)
-    const outW = 640
-    const outH = Math.round(outW / aspect)
-    canvas.width = outW
-    canvas.height = outH
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    const crop = computeCropRect(srcW, srcH, draft)
-    const margin = Math.min(0.49, Math.max(0, draft.frameMarginRatio))
-    ctx.clearRect(0, 0, outW, outH)
-    if (margin > 0.001) {
-      ctx.fillStyle = draft.frameColor
-      ctx.fillRect(0, 0, outW, outH)
-      const innerW = outW * (1 - margin)
-      const innerH = outH * (1 - margin)
-      ctx.drawImage(
-        source,
-        crop.x,
-        crop.y,
-        crop.width,
-        crop.height,
-        (outW - innerW) / 2,
-        (outH - innerH) / 2,
-        innerW,
-        innerH,
-      )
-    } else {
-      ctx.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, outW, outH)
-    }
-  }, [source, draft])
+    const ctx = canvasRef.current?.getContext('2d')
+    if (!ctx || !element) return
+    const [w, h] = element instanceof HTMLVideoElement ? [element.videoWidth, element.videoHeight] : [element.naturalWidth, element.naturalHeight]
+    if (!w || !h) return
+    ctx.canvas.width = 640
+    ctx.canvas.height = Math.round(640 / effectiveAspect(draft, w, h))
+    drawFramedSource(ctx, element, w, h, draft)
+  }, [element, draft])
 
   return (
     <div className="flex justify-center overflow-hidden rounded-2xl border border-border/70 bg-muted">
-      {source ? (
+      {element ? (
         <canvas ref={canvasRef} className="mx-auto block max-h-44 w-auto max-w-full object-contain" aria-label="切り抜きプレビュー" />
       ) : (
-        <div className="flex aspect-[4/3] items-center justify-center text-xs text-muted-foreground">
-          プレビューを読み込み中…
-        </div>
+        <div className="flex aspect-[4/3] items-center justify-center text-xs text-muted-foreground">プレビューを読み込み中…</div>
       )}
     </div>
   )

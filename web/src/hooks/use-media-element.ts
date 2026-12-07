@@ -1,59 +1,42 @@
 import { useEffect, useState } from 'react'
+import { disposeVideo, hiddenVideo } from '@/lib/media'
 import type { MediaAsset } from '@/types'
 
-export function useMediaElement(media: MediaAsset | null) {
-  const [image, setImage] = useState<HTMLImageElement | null>(null)
-  const [video, setVideo] = useState<HTMLVideoElement | null>(null)
+export type MediaElement = HTMLImageElement | HTMLVideoElement
+
+/** Decoded <img> or playing, looping <video> for [media]; null while loading. */
+export function useMediaElement(media: MediaAsset): { element: MediaElement | null; error: string | null } {
+  const [element, setElement] = useState<MediaElement | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    setImage(null)
-    setVideo(null)
+    setElement(null)
     setError(null)
-    if (!media) return
     if (media.type === 'image') {
       const img = new Image()
-      img.decoding = 'async'
-      img.onload = () => setImage(img)
-      img.onerror = () => setError('画像を読み込めませんでした')
       img.src = media.url
-      const timer = window.setTimeout(() => {
-        if (!img.complete) setError('画像の読み込みがタイムアウトしました')
-      }, 20_000)
+      let live = true
+      img.decode().then(
+        () => live && setElement(img),
+        () => live && setError('画像を読み込めませんでした'),
+      )
       return () => {
-        window.clearTimeout(timer)
-        img.onload = null
-        img.onerror = null
+        live = false
       }
     }
-    const el = document.createElement('video')
-    el.src = media.url
-    el.loop = true
-    el.muted = true
-    el.playsInline = true
-    el.preload = 'auto'
-    // iOS only reliably plays/draws video elements attached to the document.
-    el.style.position = 'fixed'
-    el.style.left = '-10000px'
-    el.style.width = '1px'
-    el.style.height = '1px'
-    el.style.opacity = '0'
-    el.setAttribute('aria-hidden', 'true')
-    document.body.appendChild(el)
-    el.onerror = () => setError('動画を読み込めませんでした')
-    const onReady = () => {
-      setVideo(el)
-      void el.play().catch(() => undefined)
-    }
-    el.addEventListener('loadeddata', onReady, { once: true })
-    return () => {
-      el.removeEventListener('loadeddata', onReady)
-      el.pause()
-      el.removeAttribute('src')
-      el.load()
-      el.remove()
-    }
+    const video = hiddenVideo(media.url)
+    video.loop = true
+    video.onerror = () => setError('動画を読み込めませんでした')
+    video.addEventListener(
+      'loadeddata',
+      () => {
+        setElement(video)
+        void video.play().catch(() => undefined)
+      },
+      { once: true },
+    )
+    return () => disposeVideo(video)
   }, [media])
 
-  return { image, video, error }
+  return { element, error }
 }

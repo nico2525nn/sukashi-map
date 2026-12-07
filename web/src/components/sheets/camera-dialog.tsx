@@ -9,12 +9,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { mediaFromFile } from '@/lib/media'
+import { currentPosition, openMedia } from '@/lib/open-media'
 import type { MapDatasets } from '@/lib/map-data'
 import { renderOverlay } from '@/lib/renderer'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
-import { reverseGeocode } from '@/lib/data'
+
+const CAMERA_ERRORS: Partial<Record<string, string>> = {
+  NotAllowedError: 'カメラの使用が許可されていません。ブラウザの設定から許可してください。',
+  NotFoundError: 'カメラが見つかりません。',
+  NotReadableError: 'カメラが他のアプリで使用中です。',
+}
 
 interface CameraDialogProps {
   datasets: MapDatasets | null
@@ -26,10 +31,6 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
   const info = useAppStore((s) => s.info)
   const style = useAppStore((s) => s.style)
   const settings = useAppStore((s) => s.settings)
-  const setMedia = useAppStore((s) => s.setMedia)
-  const resetCrop = useAppStore((s) => s.resetCrop)
-  const updateInfo = useAppStore((s) => s.updateInfo)
-  const updateInfoIfRevision = useAppStore((s) => s.updateInfoIfRevision)
   const videoRef = useRef<HTMLVideoElement>(null)
   const overlayRef = useRef<HTMLCanvasElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -95,15 +96,7 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
         window.clearTimeout(timer)
         console.error(err)
         const name = err instanceof DOMException ? err.name : ''
-        setError(
-          name === 'NotAllowedError'
-            ? 'カメラの使用が許可されていません。ブラウザの設定から許可してください。'
-            : name === 'NotFoundError'
-              ? 'カメラが見つかりません。'
-              : name === 'NotReadableError'
-                ? 'カメラが他のアプリで使用中です。'
-                : 'カメラを起動できませんでした。ブラウザのカメラ権限を確認してください。',
-        )
+        setError(CAMERA_ERRORS[name] ?? 'カメラを起動できませんでした。ブラウザのカメラ権限を確認してください。')
       })
     return () => {
       cancelled = true
@@ -123,7 +116,7 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
     canvas.height = height
     const ctx = canvas.getContext('2d')
     if (!ctx || !datasets) return
-    renderOverlay({ ctx, width, height, info, style, datasets })
+    renderOverlay(ctx, { width, height, info, style, datasets })
   }, [ready, info, style, datasets])
 
   async function capture() {
@@ -146,47 +139,11 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
           0.95,
         )
       })
+      if (token !== captureId.current) return
       const file = new File([blob], `camera_${Date.now()}.jpg`, { type: 'image/jpeg' })
-      const asset = await mediaFromFile(file)
-      if (token !== captureId.current) {
-        URL.revokeObjectURL(asset.url)
-        return
-      }
-      setMedia(asset)
-      resetCrop()
+      await openMedia(file, settings.autoLocationEnabled ? currentPosition : undefined)
       setOpen(false)
       toast.success('撮影しました')
-
-      const now = new Date()
-      updateInfo({
-        photoLat: null,
-        photoLon: null,
-        photoLocationName: '',
-        photoCountryCode: '',
-        routePolylines: [],
-        year: now.getFullYear(),
-        month: now.getMonth() + 1,
-        day: now.getDate(),
-        hour: now.getHours(),
-        minute: now.getMinutes(),
-      })
-
-      const revision = useAppStore.getState().infoRevision
-      if (settings.autoLocationEnabled && navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition(
-          async (pos) => {
-            const label = await reverseGeocode(pos.coords.latitude, pos.coords.longitude)
-            updateInfoIfRevision(revision, {
-              photoLat: pos.coords.latitude,
-              photoLon: pos.coords.longitude,
-              photoLocationName: label,
-              photoCountryCode: '',
-            })
-          },
-          () => undefined,
-          { timeout: 6000, maximumAge: 120000 },
-        )
-      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '撮影に失敗しました')
     } finally {

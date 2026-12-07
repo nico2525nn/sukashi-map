@@ -30,7 +30,7 @@ describe('searchStations company filter', () => {
       vi.fn().mockResolvedValue({ ok: true, json: async () => stations }),
     )
     expect(await searchStations('三島', '東海道線', 'JR東日本')).toHaveLength(1)
-    expect((await searchStations('三島', '東海道線', 'JR東海'))[0].company).toBe('JR東海')
+    expect((await searchStations('三島', '東海道線', 'JR東海'))[0]?.company).toBe('JR東海')
     expect(await searchStations('三島', '東海道線', 'JR西日本')).toEqual([])
   })
 }) 
@@ -40,7 +40,7 @@ describe('fetchDrivingRoute photo waypoint', () => {
     const fetchMock = mockRouteFetch()
     const via = { lat: 35.45, lon: 138.2 }
     await fetchDrivingRoute(dep, dest, via)
-    const url = String(fetchMock.mock.calls[0][0])
+    const url = String(fetchMock.mock.calls[0]?.[0])
     expect(decodeURIComponent(url)).toContain(`${via.lon},${via.lat}`)
   })
 
@@ -48,7 +48,7 @@ describe('fetchDrivingRoute photo waypoint', () => {
     const fetchMock = mockRouteFetch()
     const via = { lat: 31.23, lon: 121.47 } // Shanghai
     await fetchDrivingRoute(dep, dest, via)
-    const url = String(fetchMock.mock.calls[0][0])
+    const url = String(fetchMock.mock.calls[0]?.[0])
     expect(decodeURIComponent(url)).not.toContain(`${via.lon},${via.lat}`)
   })
 
@@ -58,9 +58,9 @@ describe('fetchDrivingRoute photo waypoint', () => {
     const near = { lat: dep.lat - 0.01, lon: dep.lon - 0.01 }
     const far = { lat: dep.lat - chord * 0.8, lon: dep.lon - chord * 0.8 }
     await fetchDrivingRoute(dep, dest, near)
-    expect(decodeURIComponent(String(fetchMock.mock.calls[0][0]))).toContain(`${near.lon},${near.lat}`)
+    expect(decodeURIComponent(String(fetchMock.mock.calls[0]?.[0]))).toContain(`${near.lon},${near.lat}`)
     fetchMock.mockClear()
     await fetchDrivingRoute(dep, dest, far)
-    expect(decodeURIComponent(String(fetchMock.mock.calls[0][0]))).not.toContain(`${far.lon},${far.lat}`)
+    expect(decodeURIComponent(String(fetchMock.mock.calls[0]?.[0]))).not.toContain(`${far.lon},${far.lat}`)
   })
 })

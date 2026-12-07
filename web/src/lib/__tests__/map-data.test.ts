@@ -12,7 +12,7 @@ beforeEach(() => {
       if (String(url).includes('japan_waterbodies')) {
         return Promise.reject(new Error('water unavailable'))
       }
-      return Promise.resolve({ ok: true, json: async () => [] })
+      return Promise.resolve({ ok: true, json: async () => ({ scale: 1, rings: [] }) })
     }),
   )
 })

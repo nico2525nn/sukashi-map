@@ -1,146 +1,106 @@
 export type TransportMode = 'AIRPLANE' | 'TRAIN' | 'OTHER' | 'SPOT'
-export type DateTimeDisplayMode = 'DATE_ONLY' | 'DATE_AND_TIME' | 'NONE'
-export type LocationDisplayMode = 'NAME' | 'COORDINATES' | 'NONE'
-export type OverlayCorner = 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT'
+export type DateDisplay = 'DATE_ONLY' | 'DATE_AND_TIME' | 'NONE'
+export type LocationDisplay = 'NAME' | 'COORDINATES' | 'NONE'
+export type Corner = 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT'
 export type ExportFormat = 'JPEG_95' | 'PNG_LOSSLESS'
 export type ThemeMode = 'SYSTEM' | 'LIGHT' | 'DARK'
 export type CropAspectPreset = 'ORIGINAL' | 'FREE' | 'RATIO_4_5' | 'RATIO_9_16' | 'RATIO_2_3' | 'RATIO_1_1'
+export type TextRole = 'title' | 'subtitle' | 'location' | 'date'
 
 export interface Coord {
   lon: number
   lat: number
 }
 
-export interface PlaceCandidate {
+/** A route endpoint: an airport (code = IATA), a station or a free place (code = ''). */
+export interface Place {
   name: string
-  subtitle: string
-  latitude: number
-  longitude: number
-  countryCode: string
-}
-
-export interface AirportRecord {
-  iata: string
-  icao: string
-  name: string
-  city: string
-  country: string
-  lat: number
-  lon: number
-}
-
-export interface StationRecord {
-  name: string
-  line: string
-  company: string
   code: string
-  lat: number
-  lon: number
+  coord: Coord | null
 }
 
-export interface RailLineEntry {
-  line: string
+export interface Endpoints {
+  from: Place
+  to: Place
+}
+
+export interface Flight extends Endpoints {
+  airline: string
+  airlineName: string
+  number: string
+  registration: string
+}
+
+export interface Train extends Endpoints {
   company: string
-  geometryKey?: string
-  geometryPoints?: number
-  geometryChains?: number
+  line: string
+  name: string
+  vehicle: string
 }
 
-export interface AirlineEntry {
-  code: string
-  shortName: string
-  fullName: string
-  country?: string
+export interface Road extends Endpoints {
+  title: string
 }
 
+export interface Spot {
+  lines: [string, string, string]
+}
+
+export interface Photo {
+  coord: Coord | null
+  name: string
+  display: LocationDisplay
+}
+
+/**
+ * Every mode keeps its own record so switching modes never loses input;
+ * [leg] exposes the active one as a discriminated union.
+ */
 export interface TransportInfo {
   mode: TransportMode
+  flight: Flight
+  train: Train
+  road: Road
+  spot: Spot
+  /** Resolved track (rail geometry or driving route) for TRAIN / OTHER. */
+  route: Coord[][]
+  photo: Photo
+  /** `YYYY-MM-DD` and `HH:mm`, the native date/time input formats. */
+  date: string
+  time: string
+  dateDisplay: DateDisplay
+}
 
-  airlineCode: string
-  airlineDisplayName: string
-  flightNumber: string
-  registrationNumber: string
-  departureAirportCode: string
-  departureAirportName: string
-  departureAirportCity: string
-  departureAirportCountry: string
-  departureLat: number | null
-  departureLon: number | null
-  arrivalAirportCode: string
-  arrivalAirportName: string
-  arrivalAirportCity: string
-  arrivalAirportCountry: string
-  arrivalLat: number | null
-  arrivalLon: number | null
+export type Leg =
+  | { mode: 'AIRPLANE'; flight: Flight }
+  | { mode: 'TRAIN'; train: Train }
+  | { mode: 'OTHER'; road: Road }
+  | { mode: 'SPOT'; spot: Spot }
 
-  isDomesticJapanRail: boolean
-  railwayCompany: string
-  railwayLineName: string
-  trainName: string
-  vehicleModel: string
-  departureStationName: string
-  departureStationGroupCode: string
-  departureStationLat: number | null
-  departureStationLon: number | null
-  departureStationCountry: string
-  arrivalStationName: string
-  arrivalStationGroupCode: string
-  arrivalStationLat: number | null
-  arrivalStationLon: number | null
-  arrivalStationCountry: string
-  selectedViaLines: string[]
-  isAutoShortestVia: boolean
+export interface Placement {
+  corner: Corner
+  /** Centre as a fraction of the canvas, or null to snap to [corner]. */
+  free: Coord2 | null
+  scale: number
+}
 
-  transportName: string
-  departurePlaceName: string
-  departurePlaceLat: number | null
-  departurePlaceLon: number | null
-  departurePlaceCountry: string
-  destinationPlaceName: string
-  destinationPlaceLat: number | null
-  destinationPlaceLon: number | null
-  destinationPlaceCountry: string
-
-  spotLine1: string
-  spotLine2: string
-  spotLine3: string
-
-  routePolylines: Coord[][]
-
-  photoLat: number | null
-  photoLon: number | null
-  photoCountryCode: string
-  photoLocationName: string
-  locationDisplayMode: LocationDisplayMode
-
-  year: number
-  month: number
-  day: number
-  hour: number
-  minute: number
-  dateTimeDisplayMode: DateTimeDisplayMode
+export interface Coord2 {
+  x: number
+  y: number
 }
 
 export interface OverlayStyle {
-  font: string
+  font: FontKey
   textColor: string
   routeColor: string
   borderColor: string
   showMap: boolean
   showOriginPlaneBadge: boolean
-  textCorner: OverlayCorner
-  mapCorner: OverlayCorner
-  textFreePos: { x: number; y: number } | null
-  mapFreePos: { x: number; y: number } | null
-  textScale: number
-  titleScale: number
-  subtitleScale: number
-  locationScale: number
-  dateScale: number
-  mapBoxScale: number
-  mapInternalZoom: number
-  mapInternalPanX: number
-  mapInternalPanY: number
+  text: Placement
+  map: Placement
+  sizes: Record<TextRole, number>
+  zoom: number
+  pan: Coord2
 }
 
 export interface CropFrameSettings {
@@ -174,7 +134,37 @@ export interface MediaAsset {
   width: number
   height: number
   file: File | null
-  capturedAt: Date
+}
+
+export interface AirportRecord {
+  iata: string
+  icao: string
+  name: string
+  city: string
+  country: string
+  lat: number
+  lon: number
+}
+
+export interface StationRecord {
+  name: string
+  line: string
+  company: string
+  code: string
+  lat: number
+  lon: number
+}
+
+export interface RailLineEntry {
+  line: string
+  company: string
+  geometryKey?: string
+}
+
+export interface AirlineEntry {
+  code: string
+  shortName: string
+  fullName: string
 }
 
 export const MODE_LABELS: Record<TransportMode, string> = {
@@ -184,14 +174,7 @@ export const MODE_LABELS: Record<TransportMode, string> = {
   SPOT: 'スポット',
 }
 
-export const MODE_ICONS: Record<TransportMode, string> = {
-  AIRPLANE: 'plane',
-  TRAIN: 'train',
-  OTHER: 'car',
-  SPOT: 'pin',
-}
-
-export const CORNER_LABELS: Record<OverlayCorner, string> = {
+export const CORNER_LABELS: Record<Corner, string> = {
   TOP_LEFT: '左上',
   TOP_RIGHT: '右上',
   BOTTOM_LEFT: '左下',
@@ -207,17 +190,18 @@ export const ASPECT_LABELS: Record<CropAspectPreset, string> = {
   RATIO_1_1: '1:1',
 }
 
-export const FONT_OPTIONS = [
-  { value: 'outfit', label: 'Outfit', family: 'Outfit' },
-  { value: 'barlow', label: 'Barlow', family: 'Barlow' },
-  { value: 'jetbrains-mono', label: 'JetBrains Mono', family: '"JetBrains Mono"' },
-  { value: 'dm-sans', label: 'DM Sans', family: '"DM Sans"' },
-  { value: 'kaisei-tokumin', label: 'Kaisei Tokumin', family: '"Kaisei Tokumin"' },
-  { value: 'noto-sans-jp', label: 'Noto Sans JP', family: '"Noto Sans JP"' },
-  { value: 'noto-serif-jp', label: 'Noto Serif JP', family: '"Noto Serif JP"' },
-  { value: 'artemis', label: 'ARTEMIS INTER', family: '"Artemis Inter"' },
-  { value: 'default', label: 'Default', family: 'system-ui' },
-] as const
+export const FONTS = {
+  outfit: { label: 'Outfit', family: '"Outfit", system-ui, sans-serif' },
+  barlow: { label: 'Barlow', family: '"Barlow", system-ui, sans-serif' },
+  'jetbrains-mono': { label: 'JetBrains Mono', family: '"JetBrains Mono", ui-monospace, monospace' },
+  'dm-sans': { label: 'DM Sans', family: '"DM Sans", system-ui, sans-serif' },
+  'kaisei-tokumin': { label: 'Kaisei Tokumin', family: '"Kaisei Tokumin", serif' },
+  'noto-sans-jp': { label: 'Noto Sans JP', family: '"Noto Sans JP", system-ui, sans-serif' },
+  'noto-serif-jp': { label: 'Noto Serif JP', family: '"Noto Serif JP", serif' },
+  artemis: { label: 'ARTEMIS INTER', family: '"Artemis Inter", "Outfit", system-ui, sans-serif' },
+  default: { label: 'Default', family: 'system-ui, sans-serif' },
+} as const satisfies Record<string, { label: string; family: string }>
+export type FontKey = keyof typeof FONTS
 
 export const COLOR_SWATCHES = [
   '#ffffff',
@@ -229,69 +213,55 @@ export const COLOR_SWATCHES = [
   '#d83b01',
   '#008272',
   '#107c10',
-]
+] as const
 
-const now = new Date()
+const pad = (n: number) => String(n).padStart(2, '0')
 
-export const defaultTransportInfo: TransportInfo = {
-  mode: 'AIRPLANE',
-  airlineCode: 'NH',
-  airlineDisplayName: 'ANA (All Nippon Airways)',
-  flightNumber: '1731',
-  registrationNumber: '',
-  departureAirportCode: 'KIX',
-  departureAirportName: 'Kansai International Airport',
-  departureAirportCity: 'Osaka',
-  departureAirportCountry: 'JP',
-  departureLat: 34.427299,
-  departureLon: 135.244003,
-  arrivalAirportCode: 'OKA',
-  arrivalAirportName: 'Naha Airport',
-  arrivalAirportCity: 'Naha',
-  arrivalAirportCountry: 'JP',
-  arrivalLat: 26.195801,
-  arrivalLon: 127.646004,
-  isDomesticJapanRail: true,
-  railwayCompany: 'JR東日本',
-  railwayLineName: '北陸新幹線',
-  trainName: 'はくたか 570',
-  vehicleModel: 'E7系',
-  departureStationName: '飯山',
-  departureStationGroupCode: '001769',
-  departureStationLat: 36.845143,
-  departureStationLon: 138.359011,
-  departureStationCountry: 'JP',
-  arrivalStationName: '東京',
-  arrivalStationGroupCode: '003766',
-  arrivalStationLat: 35.681103,
-  arrivalStationLon: 139.76788,
-  arrivalStationCountry: 'JP',
-  selectedViaLines: [],
-  isAutoShortestVia: true,
-  transportName: '湘南ドライブ',
-  departurePlaceName: '鎌倉',
-  departurePlaceLat: 35.3192,
-  departurePlaceLon: 139.5467,
-  departurePlaceCountry: 'JP',
-  destinationPlaceName: '箱根湯本',
-  destinationPlaceLat: 35.2324,
-  destinationPlaceLon: 139.1069,
-  destinationPlaceCountry: 'JP',
-  spotLine1: 'SHIBUYA SKY',
-  spotLine2: 'Tokyo Twilight',
-  spotLine3: '229m Above Ground',
-  routePolylines: [],
-  photoLat: 34.4342,
-  photoLon: 135.244,
-  photoCountryCode: 'JP',
-  photoLocationName: 'Osaka, Japan',
-  locationDisplayMode: 'NAME',
-  year: now.getFullYear(),
-  month: now.getMonth() + 1,
-  day: now.getDate(),
-  hour: now.getHours(),
-  minute: now.getMinutes(),
-  dateTimeDisplayMode: 'DATE_ONLY',
+export function localDateTime(d: Date): { date: string; time: string } {
+  return {
+    date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+    time: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+  }
+}
+
+const place = (name: string, code: string, lat: number, lon: number): Place => ({
+  name,
+  code,
+  coord: { lat, lon },
+})
+
+export const EMPTY_PLACE: Place = { name: '', code: '', coord: null }
+
+export function defaultTransportInfo(now = new Date()): TransportInfo {
+  return {
+    mode: 'AIRPLANE',
+    flight: {
+      airline: 'NH',
+      airlineName: 'ANA (All Nippon Airways)',
+      number: '1731',
+      registration: '',
+      from: place('Kansai International Airport', 'KIX', 34.427299, 135.244003),
+      to: place('Naha Airport', 'OKA', 26.195801, 127.646004),
+    },
+    train: {
+      company: 'JR東日本',
+      line: '北陸新幹線',
+      name: 'はくたか 570',
+      vehicle: 'E7系',
+      from: place('飯山', '001769', 36.845143, 138.359011),
+      to: place('東京', '003766', 35.681103, 139.76788),
+    },
+    road: {
+      title: '湘南ドライブ',
+      from: place('鎌倉', '', 35.3192, 139.5467),
+      to: place('箱根湯本', '', 35.2324, 139.1069),
+    },
+    spot: { lines: ['SHIBUYA SKY', 'Tokyo Twilight', '229m Above Ground'] },
+    route: [],
+    photo: { coord: { lat: 34.4342, lon: 135.244 }, name: 'Osaka, Japan', display: 'NAME' },
+    ...localDateTime(now),
+    dateDisplay: 'DATE_ONLY',
+  }
 }
 
 export const defaultOverlayStyle: OverlayStyle = {
@@ -301,23 +271,11 @@ export const defaultOverlayStyle: OverlayStyle = {
   borderColor: '#ffffff',
   showMap: true,
   showOriginPlaneBadge: true,
-  textCorner: 'BOTTOM_RIGHT',
-  mapCorner: 'BOTTOM_LEFT',
-  textFreePos: null,
-  mapFreePos: null,
-  textScale: 1,
-  titleScale: 1,
-  subtitleScale: 1,
-  locationScale: 1,
-  dateScale: 1,
-  mapBoxScale: 1,
-  mapInternalZoom: 1,
-  mapInternalPanX: 0,
-  mapInternalPanY: 0,
-}
-
-export function normalizeOverlayStyle(style?: Partial<OverlayStyle> | null): OverlayStyle {
-  return { ...defaultOverlayStyle, ...style }
+  text: { corner: 'BOTTOM_RIGHT', free: null, scale: 1 },
+  map: { corner: 'BOTTOM_LEFT', free: null, scale: 1 },
+  sizes: { title: 1, subtitle: 1, location: 1, date: 1 },
+  zoom: 1,
+  pan: { x: 0, y: 0 },
 }
 
 export const defaultCropFrame: CropFrameSettings = {
@@ -331,80 +289,68 @@ export const defaultCropFrame: CropFrameSettings = {
   frameColor: '#ffffff',
 }
 
-export function buildFlightCode(info: TransportInfo): string {
-  const code = info.airlineCode.trim().toUpperCase()
-  const num = info.flightNumber.trim().toUpperCase()
-  if (!code && !num) return ''
-  if (!code) return num
-  if (!num) return code
-  return num.startsWith(code) ? `${code} ${num.slice(code.length).trim()}`.trim() : `${code} ${num}`
+export function withPlacement(style: OverlayStyle, target: 'text' | 'map', patch: Partial<Placement>): OverlayStyle {
+  return { ...style, [target]: { ...style[target], ...patch } }
 }
 
-export function summaryLabel(info: TransportInfo): string {
+export function leg(info: TransportInfo): Leg {
   switch (info.mode) {
-    case 'AIRPLANE': {
-      const route = [info.departureAirportCode, info.arrivalAirportCode].filter(Boolean).join(' ✈ ')
-      return [buildFlightCode(info), route].filter(Boolean).join(' · ') || 'Flight'
-    }
-    case 'TRAIN': {
-      const route = [info.departureStationName, info.arrivalStationName].filter(Boolean).join(' → ')
-      return [info.railwayLineName, route].filter(Boolean).join(' · ') || 'Train'
-    }
-    case 'OTHER': {
-      const route = [info.departurePlaceName, info.destinationPlaceName].filter(Boolean).join(' → ')
-      return [info.transportName, route].filter(Boolean).join(' · ') || 'Drive'
-    }
+    case 'AIRPLANE':
+      return { mode: info.mode, flight: info.flight }
+    case 'TRAIN':
+      return { mode: info.mode, train: info.train }
+    case 'OTHER':
+      return { mode: info.mode, road: info.road }
     case 'SPOT':
-      return [info.spotLine1, info.spotLine2, info.spotLine3].find(Boolean) || 'Spot'
+      return { mode: info.mode, spot: info.spot }
   }
 }
 
-export function currentGpsCoord(info: TransportInfo): Coord | null {
-  if (info.photoLat == null || info.photoLon == null) return null
-  return { lon: info.photoLon, lat: info.photoLat }
+export function endpoints(info: TransportInfo): Endpoints | null {
+  const active = leg(info)
+  switch (active.mode) {
+    case 'AIRPLANE':
+      return active.flight
+    case 'TRAIN':
+      return active.train
+    case 'OTHER':
+      return active.road
+    case 'SPOT':
+      return null
+  }
 }
 
 /** Coordinates that decide which map datasets and viewport are needed. */
 export function mapAnchorPoints(info: TransportInfo): Coord[] {
-  return [startCoord(info), endCoord(info), currentGpsCoord(info)].filter(
-    (point): point is Coord => point != null,
-  )
+  const ends = endpoints(info)
+  return [ends?.from.coord, ends?.to.coord, info.photo.coord].filter((p): p is Coord => p != null)
 }
 
-export function startCoord(info: TransportInfo): Coord | null {
-  switch (info.mode) {
-    case 'AIRPLANE':
-      return info.departureLat != null && info.departureLon != null
-        ? { lon: info.departureLon, lat: info.departureLat }
-        : null
-    case 'TRAIN':
-      return info.departureStationLat != null && info.departureStationLon != null
-        ? { lon: info.departureStationLon, lat: info.departureStationLat }
-        : null
-    case 'OTHER':
-      return info.departurePlaceLat != null && info.departurePlaceLon != null
-        ? { lon: info.departurePlaceLon, lat: info.departurePlaceLat }
-        : null
-    case 'SPOT':
-      return null
-  }
+export function flightCode(flight: Flight): string {
+  const code = flight.airline.trim().toUpperCase()
+  const num = flight.number.trim().toUpperCase()
+  const bare = code && num.startsWith(code) ? num.slice(code.length).trim() : num
+  return [code, bare].filter(Boolean).join(' ')
 }
 
-export function endCoord(info: TransportInfo): Coord | null {
-  switch (info.mode) {
-    case 'AIRPLANE':
-      return info.arrivalLat != null && info.arrivalLon != null
-        ? { lon: info.arrivalLon, lat: info.arrivalLat }
-        : null
-    case 'TRAIN':
-      return info.arrivalStationLat != null && info.arrivalStationLon != null
-        ? { lon: info.arrivalStationLon, lat: info.arrivalStationLat }
-        : null
-    case 'OTHER':
-      return info.destinationPlaceLat != null && info.destinationPlaceLon != null
-        ? { lon: info.destinationPlaceLon, lat: info.destinationPlaceLat }
-        : null
+const joined = (separator: string, parts: string[]) => parts.filter(Boolean).join(separator)
+
+export function summaryLabel(info: TransportInfo): string {
+  const active = leg(info)
+  switch (active.mode) {
+    case 'AIRPLANE': {
+      const { from, to } = active.flight
+      return joined(' · ', [flightCode(active.flight), joined(' ✈ ', [from.code, to.code])]) || 'Flight'
+    }
+    case 'TRAIN': {
+      const { line, from, to } = active.train
+      return joined(' · ', [line, joined(' → ', [from.name, to.name])]) || 'Train'
+    }
+    case 'OTHER': {
+      const { title, from, to } = active.road
+      return joined(' · ', [title, joined(' → ', [from.name, to.name])]) || 'Drive'
+    }
     case 'SPOT':
-      return null
+      return active.spot.lines.find(Boolean) ?? 'Spot'
   }
 }

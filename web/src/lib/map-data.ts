@@ -1,3 +1,5 @@
+import type { Coord } from '@/types'
+
 export type Ring = [number, number][]
 
 interface EncodedRings {
@@ -5,21 +7,11 @@ interface EncodedRings {
   rings: number[][]
 }
 
-/** Decode the compact delta-encoded integer rings used by the Web assets. */
-export function decodeRings(data: Ring[] | EncodedRings): Ring[] {
-  if (Array.isArray(data)) return data
-  const { scale, rings } = data
-  return rings.map((flat) => {
-    const ring: Ring = []
-    let x = 0
-    let y = 0
-    for (let index = 0; index < flat.length; index += 2) {
-      x += flat[index]
-      y += flat[index + 1]
-      ring.push([x / scale, y / scale])
-    }
-    return ring
-  })
+export interface Bounds {
+  minLon: number
+  maxLon: number
+  minLat: number
+  maxLat: number
 }
 
 export interface MapDatasets {
@@ -30,218 +22,139 @@ export interface MapDatasets {
   usStates: Ring[]
 }
 
-const cache = new Map<string, Promise<Ring[]>>()
-
-function dataUrl(name: string): string {
-  return `${import.meta.env.BASE_URL}data/${name}`
-}
-
-function loadRings(name: string): Promise<Ring[]> {
-  const cached = cache.get(name)
-  if (cached) return cached
-  const promise = fetch(dataUrl(name))
-    .then((res) => {
-      if (!res.ok) throw new Error(`map asset ${name}: ${res.status}`)
-      return res.json().then(decodeRings)
-    })
-    .catch((err) => {
-      cache.delete(name)
-      throw err
-    })
-  cache.set(name, promise)
-  return promise
-}
-
-export const loadWorldMap = () => loadRings('world_map_coarse.json')
-export const loadJapanCoast = () => loadRings('japan_coastline_highres.json')
-export const loadJapanPrefectures = () => loadRings('japan_prefectures.json')
-export const loadJapanWater = () => loadRings('japan_waterbodies.json')
-export const loadUsStates = () => loadRings('us_states.json')
-
-export async function loadAllMapDatasets(): Promise<MapDatasets> {
-  const [world, japanCoast, japanPrefectures, japanWater, usStates] = await Promise.all([
-    loadWorldMap(),
-    loadJapanCoast(),
-    loadJapanPrefectures(),
-    loadJapanWater(),
-    loadUsStates(),
-  ])
-  return { world, japanCoast, japanPrefectures, japanWater, usStates }
-}
-
-export interface Bounds {
-  minLon: number
-  maxLon: number
-  minLat: number
-  maxLat: number
-}
-
-const boundsCache = new WeakMap<Ring, Bounds>()
-
-export function ringBounds(ring: Ring): Bounds | null {
-  const cached = boundsCache.get(ring)
-  if (cached) return cached
-  if (!ring.length) return null
-  let minLon = Infinity
-  let maxLon = -Infinity
-  let minLat = Infinity
-  let maxLat = -Infinity
-  for (const [lon, lat] of ring) {
-    if (lon < minLon) minLon = lon
-    if (lon > maxLon) maxLon = lon
-    if (lat < minLat) minLat = lat
-    if (lat > maxLat) maxLat = lat
-  }
-  const bounds = { minLon, maxLon, minLat, maxLat }
-  boundsCache.set(ring, bounds)
-  return bounds
-}
-
-export function pointInRing(lon: number, lat: number, ring: Ring): boolean {
-  let inside = false
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [xi, yi] = ring[i]
-    const [xj, yj] = ring[j]
-    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
-      inside = !inside
-    }
-  }
-  return inside
-}
-
-const containingCache = new WeakMap<Ring[], Map<string, Ring | null>>()
-
-export function findEnclosingRing(lon: number, lat: number, rings: Ring[]): Ring | null {
-  let cache = containingCache.get(rings)
-  if (!cache) {
-    cache = new Map()
-    containingCache.set(rings, cache)
-  }
-  const key = `${lon.toFixed(3)}:${lat.toFixed(3)}`
-  if (cache.has(key)) return cache.get(key) ?? null
-  for (const ring of rings) {
-    const b = ringBounds(ring)
-    if (!b) continue
-    if (lon < b.minLon || lon > b.maxLon || lat < b.minLat || lat > b.maxLat) continue
-    if (pointInRing(lon, lat, ring)) {
-      cache.set(key, ring)
-      return ring
-    }
-  }
-  cache.set(key, null)
-  return null
-}
-
-export function isInJapan(lon: number, lat: number): boolean {
-  const main = lon >= 122 && lon <= 148 && lat >= 24 && lat <= 47
-  // Minamitorishima is administered by Tokyo but lies far east of the main box.
-  const minamitorishima = lon >= 153 && lon <= 154.5 && lat >= 23.5 && lat <= 25
-  return main || minamitorishima
-}
-
-export function isInUs(lon: number, lat: number): boolean {
-  // Mainland, Alaska, Hawaii, and the Aleutians on the positive side of the
-  // dateline; the bundled US state polygons contain all of them.
-  const inLongitude = (lon >= -180 && lon <= -60) || (lon >= 170 && lon <= 180)
-  return inLongitude && lat >= 14 && lat <= 84
-}
-
-export function boundsAround(lon: number, lat: number, lonSpan: number, latSpan: number): Bounds {
-  return {
-    minLon: lon - lonSpan / 2,
-    maxLon: lon + lonSpan / 2,
-    minLat: lat - latSpan / 2,
-    maxLat: lat + latSpan / 2,
-  }
-}
-
-let datasetCache: MapDatasets = {
-  world: [],
-  japanCoast: [],
-  japanPrefectures: [],
-  japanWater: [],
-  usStates: [],
-}
-let worldPromise: Promise<Ring[]> | null = null
-let japanPromise: Promise<[Ring[], Ring[], Ring[]]> | null = null
-let usPromise: Promise<Ring[]> | null = null
-
-export function needsMapRegions(points: { lon: number; lat: number }[]): {
-  japan: boolean
-  us: boolean
-} {
-  return {
-    japan: points.some((p) => isInJapan(p.lon, p.lat)),
-    us: points.some((p) => isInUs(p.lon, p.lat)),
-  }
-}
-
-/** True when every layer required by these anchors is already loaded. */
-export function mapDatasetsReady(
-  points: { lon: number; lat: number }[],
-  datasets: MapDatasets | null,
-): boolean {
-  if (!datasets || datasets.world.length === 0) return false
-  const { japan, us } = needsMapRegions(points)
-  if (japan && (datasets.japanCoast.length === 0 || datasets.japanPrefectures.length === 0)) {
-    return false
-  }
-  if (us && datasets.usStates.length === 0) return false
-  return true
-}
-
-/**
- * Loads only the layers needed by the current anchors, reusing everything already fetched.
- * World is always required as the fallback/context layer. A pending layer for an
- * unrelated region is never awaited: switching from Paris to Tokyo must not make
- * the Paris request (or its failure) block the Tokyo export.
- */
-export async function ensureMapDatasetsFor(points: { lon: number; lat: number }[]): Promise<MapDatasets> {
-  const { japan: needJapan, us: needUs } = needsMapRegions(points)
-  worldPromise ??= loadWorldMap().catch((err) => {
-    worldPromise = null
-    throw err
-  })
-  if (needJapan) {
-    japanPromise ??= Promise.all([
-      loadJapanCoast(),
-      loadJapanPrefectures(),
-      // Lakes are decorative; a missing lake file must not hide the whole map.
-      loadJapanWater().catch(() => [] as Ring[]),
-    ]).catch((err) => {
-      japanPromise = null
-      throw err
-    })
-  } else {
-    void japanPromise?.catch(() => undefined)
-  }
-  if (needUs) {
-    usPromise ??= loadUsStates().catch((err) => {
-      usPromise = null
-      throw err
-    })
-  } else {
-    void usPromise?.catch(() => undefined)
-  }
-  const [world, japan, us] = await Promise.all([
-    worldPromise,
-    needJapan ? japanPromise : Promise.resolve(null),
-    needUs ? usPromise : Promise.resolve(null),
-  ])
-  datasetCache = {
-    world,
-    japanCoast: japan?.[0] ?? datasetCache.japanCoast,
-    japanPrefectures: japan?.[1] ?? datasetCache.japanPrefectures,
-    japanWater: japan?.[2] ?? datasetCache.japanWater,
-    usStates: us ?? datasetCache.usStates,
-  }
-  return datasetCache
-}
-
 export const EMPTY_MAP_DATASETS: MapDatasets = {
   world: [],
   japanCoast: [],
   japanPrefectures: [],
   japanWater: [],
   usStates: [],
+}
+
+/** Decodes the delta-encoded integer rings written by scripts/build-web-map-data.py. */
+export function decodeRings({ scale, rings }: EncodedRings): Ring[] {
+  return rings.map((flat) => {
+    const ring: Ring = []
+    let x = 0
+    let y = 0
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      x += flat[i] ?? 0
+      y += flat[i + 1] ?? 0
+      ring.push([x / scale, y / scale])
+    }
+    return ring
+  })
+}
+
+const files = new Map<string, Promise<Ring[]>>()
+
+/** Fetches one ring file once; a failed fetch is forgotten so it can be retried. */
+function loadRings(name: string): Promise<Ring[]> {
+  const cached = files.get(name)
+  if (cached) return cached
+  const promise = fetch(`${import.meta.env.BASE_URL}data/${name}.json`).then(async (res) => {
+    if (!res.ok) throw new Error(`map asset ${name}: ${res.status}`)
+    return decodeRings((await res.json()) as EncodedRings)
+  })
+  files.set(name, promise)
+  promise.catch(() => files.delete(name))
+  return promise
+}
+
+export function isInJapan({ lon, lat }: Coord): boolean {
+  const main = lon >= 122 && lon <= 148 && lat >= 24 && lat <= 47
+  // Minamitorishima is administered by Tokyo but lies far east of the main box.
+  const minamitorishima = lon >= 153 && lon <= 154.5 && lat >= 23.5 && lat <= 25
+  return main || minamitorishima
+}
+
+/** Mainland, Alaska, Hawaii and the Aleutians on both sides of the dateline. */
+export function isInUs({ lon, lat }: Coord): boolean {
+  return (lon <= -60 || lon >= 170) && lat >= 14 && lat <= 84
+}
+
+export function needsMapRegions(points: Coord[]): { japan: boolean; us: boolean } {
+  return { japan: points.some(isInJapan), us: points.some(isInUs) }
+}
+
+/** True when every layer required by these anchors is already loaded. */
+export function mapDatasetsReady(points: Coord[], datasets: MapDatasets | null): boolean {
+  if (!datasets?.world.length) return false
+  const { japan, us } = needsMapRegions(points)
+  return (!japan || (datasets.japanCoast.length > 0 && datasets.japanPrefectures.length > 0)) &&
+    (!us || datasets.usStates.length > 0)
+}
+
+let loaded: MapDatasets = EMPTY_MAP_DATASETS
+
+/**
+ * Loads only the layers needed by the anchors, keeping everything already fetched.
+ * A pending request for another region is never awaited, so switching from Paris
+ * to Tokyo cannot be blocked by (or fail because of) the Paris request.
+ */
+export async function ensureMapDatasetsFor(points: Coord[]): Promise<MapDatasets> {
+  const { japan, us } = needsMapRegions(points)
+  const [world, japanLayers, usStates] = await Promise.all([
+    loadRings('world_map_coarse'),
+    japan
+      ? Promise.all([
+          loadRings('japan_coastline_highres'),
+          loadRings('japan_prefectures'),
+          // Lakes are decorative; a missing lake file must not hide the whole map.
+          loadRings('japan_waterbodies').catch((): Ring[] => []),
+        ])
+      : null,
+    us ? loadRings('us_states') : null,
+  ])
+  loaded = {
+    world,
+    japanCoast: japanLayers?.[0] ?? loaded.japanCoast,
+    japanPrefectures: japanLayers?.[1] ?? loaded.japanPrefectures,
+    japanWater: japanLayers?.[2] ?? loaded.japanWater,
+    usStates: usStates ?? loaded.usStates,
+  }
+  return loaded
+}
+
+const boundsCache = new WeakMap<Ring, Bounds>()
+
+export function ringBounds(ring: Ring): Bounds {
+  const cached = boundsCache.get(ring)
+  if (cached) return cached
+  const bounds = { minLon: Infinity, maxLon: -Infinity, minLat: Infinity, maxLat: -Infinity }
+  for (const [lon, lat] of ring) {
+    bounds.minLon = Math.min(bounds.minLon, lon)
+    bounds.maxLon = Math.max(bounds.maxLon, lon)
+    bounds.minLat = Math.min(bounds.minLat, lat)
+    bounds.maxLat = Math.max(bounds.maxLat, lat)
+  }
+  boundsCache.set(ring, bounds)
+  return bounds
+}
+
+function pointInRing({ lon, lat }: Coord, ring: Ring): boolean {
+  let inside = false
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i] ?? [0, 0]
+    const [xj, yj] = ring[j] ?? [0, 0]
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside
+  }
+  return inside
+}
+
+const enclosingCache = new WeakMap<Ring[], Map<string, Ring | null>>()
+
+export function findEnclosingRing(point: Coord, rings: Ring[]): Ring | null {
+  const cache = enclosingCache.get(rings) ?? new Map<string, Ring | null>()
+  enclosingCache.set(rings, cache)
+  const key = `${point.lon.toFixed(3)}:${point.lat.toFixed(3)}`
+  const hit = cache.get(key)
+  if (hit !== undefined) return hit
+  const found =
+    rings.find((ring) => {
+      const b = ringBounds(ring)
+      const inBox = point.lon >= b.minLon && point.lon <= b.maxLon && point.lat >= b.minLat && point.lat <= b.maxLat
+      return inBox && pointInRing(point, ring)
+    }) ?? null
+  cache.set(key, found)
+  return found
 }

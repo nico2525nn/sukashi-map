@@ -7,7 +7,7 @@ import {
   SheetDescription,
   SheetTitle,
 } from '@/components/ui/sheet'
-import { useIsCoarsePointer, useIsMobile, useIsShortLandscape } from '@/hooks/use-media-query'
+import { useSheetLayout } from '@/hooks/use-media-query'
 import { useUiStore } from '@/store/ui-store'
 import { cn } from '@/lib/utils'
 
@@ -32,18 +32,15 @@ export function SheetShell({
   className,
   compact,
 }: SheetShellProps) {
-  const isMobile = useIsMobile()
-  const shortLandscape = useIsShortLandscape()
-  const coarse = useIsCoarsePointer()
-  const compactSide = shortLandscape && coarse
-  const sideSheet = !isMobile || shortLandscape
+  const layout = useSheetLayout()
+  const sideSheet = layout !== 'bottom'
   const sheetOpener = useUiStore((state) => state.sheetOpener)
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
         side={sideSheet ? 'right' : 'bottom'}
         showCloseButton={false}
-        style={compactSide ? { width: 'min(20rem, 70vw)' } : undefined}
+        style={layout === 'side-compact' ? { width: 'min(20rem, 70vw)' } : undefined}
         onCloseAutoFocus={(event) => {
           if (!sheetOpener) return
           const label = sheetOpener.label
@@ -70,13 +67,11 @@ export function SheetShell({
         }}
         className={cn(
           'flex flex-col gap-0 bg-card p-0',
-          sideSheet
-            ? compactSide
-              ? 'border-l-0 p-0'
-              : 'w-full border-l-0 p-0 sm:max-w-[25rem]!'
-            : compact
-              ? 'max-h-[50dvh] rounded-t-[2rem] border-t-0'
-              : 'max-h-[92dvh] rounded-t-[2rem] border-t-0',
+          {
+            'side-compact': 'border-l-0 p-0',
+            side: 'w-full border-l-0 p-0 sm:max-w-[25rem]!',
+            bottom: cn('rounded-t-[2rem] border-t-0', compact ? 'max-h-[50dvh]' : 'max-h-[92dvh]'),
+          }[layout],
           className,
         )}
       >

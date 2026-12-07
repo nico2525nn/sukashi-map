@@ -7,7 +7,6 @@
 - React 19 + TypeScript + Vite
 - Tailwind CSS v4 + shadcn/ui (Radix)
 - Zustand（スタイル・設定・履歴の永続化）
-- Rust → WebAssembly (`wasm/geo-core`): 座標パース/整形、大圏航路、距離、RDP 簡略化
 - Canvas 2D: 写真・動画のプレビュー、地図・テキスト透かし、JPEG/PNG/MP4/WebM 書き出し
 
 ## 開発
@@ -16,14 +15,6 @@
 npm ci
 npm run dev
 ```
-
-Wasm を再ビルドする場合（Rust + wasm-pack が必要）:
-
-```bash
-npm run build:wasm
-```
-
-生成物は `src/wasm/geo/` にコミットしています。CI では Rust ツールチェーン不要です。
 
 鉄道形状データを再生成する場合:
 

@@ -1,522 +1,329 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { Pause, Play, Volume2, VolumeX } from 'lucide-react'
-import type { MediaAsset, OverlayStyle } from '@/types'
-import type { MapDatasets } from '@/lib/map-data'
-import { computeCropRect } from '@/lib/export'
-import { createMapLayerCache, hitTest, renderOverlay, type OverlayLayout } from '@/lib/renderer'
-import { useAppStore } from '@/store/app-store'
 import { Button } from '@/components/ui/button'
+import type { MediaElement } from '@/hooks/use-media-element'
+import { drawFramedSource } from '@/lib/export'
+import type { MapDatasets } from '@/lib/map-data'
+import { createMapLayer, hitTest, renderOverlay, type OverlayLayout, type Rect, type Target } from '@/lib/renderer'
 import { cn } from '@/lib/utils'
+import { useAppStore } from '@/store/app-store'
+import { withPlacement, type Coord2, type OverlayStyle } from '@/types'
 
 interface PreviewStageProps {
-  className?: string
-  media: MediaAsset
-  source: HTMLImageElement | HTMLVideoElement | null
+  element: MediaElement | null
   aspect: number
-  datasets: MapDatasets | null
-  renderKey?: number
+  datasets: MapDatasets
+  renderKey: number
+  className: string
 }
 
-type DragMode = 'text-move' | 'text-resize' | 'map-move' | 'map-resize' | 'map-pinch' | null
+type Drag =
+  | { kind: 'move'; target: Target; origin: Coord2; center: Coord2 }
+  | { kind: 'resize'; target: Target; center: Coord2; distance: number }
+  | { kind: 'pinch'; distance: number; midpoint: Coord2 }
 
-function drawBackground(
-  canvas: HTMLCanvasElement,
-  source: CanvasImageSource,
-  sourceWidth: number,
-  sourceHeight: number,
-  crop: ReturnType<typeof useAppStore.getState>['crop'],
-) {
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
-  const rect = computeCropRect(sourceWidth, sourceHeight, crop)
-  const w = canvas.width
-  const h = canvas.height
-  ctx.clearRect(0, 0, w, h)
-  const margin = Math.min(0.49, Math.max(0, crop.frameMarginRatio))
-  if (margin > 0.001) {
-    ctx.fillStyle = crop.frameColor
-    ctx.fillRect(0, 0, w, h)
-    const innerW = w * (1 - margin)
-    const innerH = h * (1 - margin)
-    ctx.drawImage(
-      source,
-      rect.x,
-      rect.y,
-      rect.width,
-      rect.height,
-      (w - innerW) / 2,
-      (h - innerH) / 2,
-      innerW,
-      innerH,
-    )
-  } else {
-    ctx.drawImage(source, rect.x, rect.y, rect.width, rect.height, 0, 0, w, h)
-  }
+const SCALE_RANGE = [0.5, 2.5] as const
+const clamp = (v: number, [min, max]: readonly [number, number]) => Math.min(max, Math.max(min, v))
+const distance = (a: Coord2, b: Coord2) => Math.hypot(a.x - b.x, a.y - b.y)
+const centerOf = (r: Rect): Coord2 => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 })
+const MAP_IDLE_MS = 160
+
+function toggleMuted(video: HTMLVideoElement): boolean {
+  video.muted = !video.muted
+  return video.muted
 }
 
-function drawSelection(
-  ctx: CanvasRenderingContext2D,
-  layout: OverlayLayout,
-  target: 'text' | 'map',
-  dpr: number,
-) {
-  const b = target === 'text' ? layout.textBounds : layout.mapBounds
-  if (!b) return
+function drawSelection(ctx: CanvasRenderingContext2D, box: Rect, dpr: number) {
   const pad = 6 * dpr
   ctx.save()
   ctx.strokeStyle = 'rgba(255,255,255,0.9)'
   ctx.lineWidth = 2 * dpr
   ctx.setLineDash([8 * dpr, 6 * dpr])
   ctx.beginPath()
-  ctx.roundRect(b.x - pad, b.y - pad, b.width + pad * 2, b.height + pad * 2, 10 * dpr)
+  ctx.roundRect(box.x - pad, box.y - pad, box.width + pad * 2, box.height + pad * 2, 10 * dpr)
   ctx.stroke()
-  ctx.setLineDash([])
-  ctx.fillStyle = '#6b7cff'
-  ctx.beginPath()
-  ctx.arc(b.x + b.width, b.y, 8 * dpr, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.fillStyle = '#ffffff'
-  ctx.beginPath()
-  ctx.arc(b.x + b.width, b.y, 3.5 * dpr, 0, Math.PI * 2)
-  ctx.fill()
+  for (const [r, color] of [[8, '#6b7cff'], [3.5, '#ffffff']] as const) {
+    ctx.fillStyle = color
+    ctx.beginPath()
+    ctx.arc(box.x + box.width, box.y, r * dpr, 0, Math.PI * 2)
+    ctx.fill()
+  }
   ctx.restore()
 }
 
-export function PreviewStage({
-  media,
-  source,
-  aspect,
-  datasets,
-  renderKey = 0,
-  className,
-}: PreviewStageProps) {
+export function PreviewStage({ element, aspect, datasets, renderKey, className }: PreviewStageProps) {
   const info = useAppStore((s) => s.info)
   const style = useAppStore((s) => s.style)
   const crop = useAppStore((s) => s.crop)
   const updateStyle = useAppStore((s) => s.updateStyle)
-  const stageSlotRef = useRef<HTMLDivElement>(null)
+  const slotRef = useRef<HTMLDivElement>(null)
   const bgRef = useRef<HTMLCanvasElement>(null)
   const overlayRef = useRef<HTMLCanvasElement>(null)
   const layoutRef = useRef<OverlayLayout | null>(null)
-  const mapLayerRef = useRef(createMapLayerCache())
+  const mapLayer = useRef(createMapLayer())
+  const dragRef = useRef<{ drag: Drag; base: OverlayStyle; pointers: Map<number, Coord2> } | null>(null)
   const [slot, setSlot] = useState({ w: 1, h: 1 })
-  const [active, setActive] = useState<'text' | 'map' | null>(null)
+  const [active, setActive] = useState<Target | null>(null)
+  const [dragStyle, setDragStyle] = useState<OverlayStyle | null>(null)
   const [playing, setPlaying] = useState(true)
   const [muted, setMuted] = useState(true)
-  const [dragStyle, setDragStyle] = useState<OverlayStyle | null>(null)
-  const [mapIdleTick, setMapIdleTick] = useState(0)
-  const dragRef = useRef<{
-    mode: DragMode
-    pointerId: number
-    startX: number
-    startY: number
-    initStyle: OverlayStyle
-    initCenter: { x: number; y: number }
-    initDist: number
-    pointers: Map<number, { x: number; y: number }>
-    pinchDist: number
-    pinchCenter: { x: number; y: number }
-    pinchZoom: number
-  } | null>(null)
-  const styleRef = useRef(style)
-  styleRef.current = style
-  const effectiveStyle = dragStyle ?? style
-  const lastMoveRef = useRef(0)
-  useEffect(() => {
-    setPlaying(true)
-    setMuted(true)
-  }, [media.url])
-
-  const activeSource =
-    media.type === 'image'
-      ? source instanceof HTMLImageElement
-        ? source
-        : null
-      : source instanceof HTMLVideoElement
-        ? source
-        : null
-
-  useEffect(() => {
-    const video = activeSource
-    if (!(video instanceof HTMLVideoElement)) return
-    const onPlay = () => setPlaying(true)
-    const onPause = () => setPlaying(false)
-    const onEnded = () => setPlaying(false)
-    video.addEventListener('play', onPlay)
-    video.addEventListener('pause', onPause)
-    video.addEventListener('ended', onEnded)
-    return () => {
-      video.removeEventListener('play', onPlay)
-      video.removeEventListener('pause', onPause)
-      video.removeEventListener('ended', onEnded)
-    }
-  }, [activeSource])
-
-
-  useLayoutEffect(() => {
-    const el = stageSlotRef.current
-    if (!el) return
-    const update = () => {
-      const r = el.getBoundingClientRect()
-      setSlot({ w: Math.max(1, r.width), h: Math.max(1, r.height) })
-    }
-    update()
-    const ro = new ResizeObserver(update)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [])
+  const [idleTick, setIdleTick] = useState(0)
+  const lastChange = useRef(0)
+  const effective = dragStyle ?? style
+  const video = element instanceof HTMLVideoElement ? element : null
 
   const stageW = Math.max(1, Math.min(slot.w, slot.h * aspect))
   const stageH = Math.max(1, stageW / aspect)
-  const requestedDpr = Math.min(2, window.devicePixelRatio || 1)
-  const dpr = Math.max(1, Math.min(requestedDpr, Math.sqrt(12_000_000 / (stageW * stageH))))
+  const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1, Math.sqrt(12_000_000 / (stageW * stageH))))
   const canvasW = Math.max(1, Math.round(stageW * dpr))
   const canvasH = Math.max(1, Math.round(stageH * dpr))
 
+  useLayoutEffect(() => {
+    const el = slotRef.current
+    if (!el) return
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setSlot({ w: Math.max(1, entry.contentRect.width), h: Math.max(1, entry.contentRect.height) })
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
   useEffect(() => {
-    if (!bgRef.current || !activeSource) return
+    if (!video) return
+    const sync = () => setPlaying(!video.paused && !video.ended)
+    for (const name of ['play', 'pause', 'ended'] as const) video.addEventListener(name, sync)
+    return () => {
+      for (const name of ['play', 'pause', 'ended'] as const) video.removeEventListener(name, sync)
+    }
+  }, [video])
+
+  useEffect(() => {
     const canvas = bgRef.current
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx || !element) return
     canvas.width = canvasW
     canvas.height = canvasH
-    if (activeSource instanceof HTMLVideoElement) {
-      if (activeSource.readyState >= 2) {
-        drawBackground(canvas, activeSource, activeSource.videoWidth || media.width, activeSource.videoHeight || media.height, crop)
-      }
-      let raf = 0
-      const loop = () => {
-        if (!activeSource.paused && !activeSource.ended) {
-          drawBackground(canvas, activeSource, activeSource.videoWidth || media.width, activeSource.videoHeight || media.height, crop)
-        }
-        raf = requestAnimationFrame(loop)
-      }
-      loop()
-      return () => cancelAnimationFrame(raf)
+    const draw = () => {
+      const [w, h] = element instanceof HTMLVideoElement ? [element.videoWidth, element.videoHeight] : [element.naturalWidth, element.naturalHeight]
+      drawFramedSource(ctx, element, w, h, crop)
     }
-    drawBackground(canvas, activeSource, activeSource.naturalWidth || media.width, activeSource.naturalHeight || media.height, crop)
-  }, [activeSource, canvasW, canvasH, crop, media.width, media.height])
+    draw()
+    if (!video) return
+    let raf = 0
+    const loop = () => {
+      if (!video.paused) draw()
+      raf = requestAnimationFrame(loop)
+    }
+    loop()
+    return () => cancelAnimationFrame(raf)
+  }, [element, video, canvasW, canvasH, crop])
 
-  const lastStyleChangeRef = useRef(0)
+  // A changed style renders the map at reduced resolution; once it settles, at full.
   useLayoutEffect(() => {
-    lastStyleChangeRef.current = performance.now()
-    const timer = window.setTimeout(() => setMapIdleTick((value) => value + 1), 160)
+    lastChange.current = performance.now()
+    const timer = window.setTimeout(() => setIdleTick((v) => v + 1), MAP_IDLE_MS)
     return () => window.clearTimeout(timer)
-  }, [effectiveStyle, info])
+  }, [effective, info])
 
   useLayoutEffect(() => {
     const canvas = overlayRef.current
-    if (!canvas) return
-    if (canvas.width !== canvasW) canvas.width = canvasW
-    if (canvas.height !== canvasH) canvas.height = canvasH
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    if (!datasets) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height)
-      layoutRef.current = null
-      return
-    }
-    const maxDimension = Math.max(canvasW, canvasH)
-    const fullMapScale = Math.min(1, 1200 / maxDimension)
-    const fastMap = performance.now() - lastStyleChangeRef.current < 160
-    const mapScale =
-      fastMap && maxDimension > 1000 ? Math.min(fullMapScale, 650 / maxDimension) : fullMapScale
-    const layout = renderOverlay({
-      ctx,
-      width: canvasW,
-      height: canvasH,
-      info,
-      style: effectiveStyle,
-      datasets,
-      mapLayer: mapLayerRef.current,
-      mapScale,
-      forceMapRedraw: !fastMap,
-    })
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx) return
+    canvas.width = canvasW
+    canvas.height = canvasH
+    const longest = Math.max(canvasW, canvasH)
+    const settled = performance.now() - lastChange.current >= MAP_IDLE_MS
+    const rasterScale = Math.min(1, (settled ? 1200 : 650) / longest)
+    const layout = renderOverlay(ctx, { width: canvasW, height: canvasH, info, style: effective, datasets }, mapLayer.current, rasterScale)
     layoutRef.current = layout
-    if (active) drawSelection(ctx, layout, active, dpr)
-  }, [canvasW, canvasH, info, effectiveStyle, datasets, active, dpr, renderKey, mapIdleTick])
+    const box = active ? layout[active] : null
+    if (box) drawSelection(ctx, box, dpr)
+  }, [canvasW, canvasH, info, effective, datasets, active, dpr, renderKey, idleTick])
 
-  function toCanvas(e: React.PointerEvent<HTMLCanvasElement>) {
-    const canvas = overlayRef.current
-    if (!canvas) return { x: 0, y: 0 }
-    const rect = canvas.getBoundingClientRect()
-    return {
-      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
-    }
+  const toCanvas = (e: { clientX: number; clientY: number }): Coord2 => {
+    const rect = overlayRef.current?.getBoundingClientRect()
+    if (!rect) return { x: 0, y: 0 }
+    return { x: ((e.clientX - rect.left) / rect.width) * canvasW, y: ((e.clientY - rect.top) / rect.height) * canvasH }
   }
 
-  function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
-    const existing = dragRef.current
-    if (existing) {
-      existing.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-      if (existing.pointers.size >= 2) {
-        const pts = Array.from(existing.pointers.values())
-        existing.mode = 'map-pinch'
-        existing.initStyle = styleRef.current
-        existing.pinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
-        existing.pinchCenter = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 }
-        existing.pinchZoom = styleRef.current.mapInternalZoom
+  /** Free centre of a target, falling back to where its corner placement put it. */
+  const freeCenter = (s: OverlayStyle, target: Target): Coord2 | null => {
+    const box = layoutRef.current?.[target]
+    if (s[target].free) return s[target].free
+    return box ? { x: centerOf(box).x / canvasW, y: centerOf(box).y / canvasH } : null
+  }
+
+  function onPointerDown(e: PointerEvent<HTMLCanvasElement>) {
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const point = { x: e.clientX, y: e.clientY }
+    const current = dragRef.current
+    if (current) {
+      current.pointers.set(e.pointerId, point)
+      const [a, b] = [...current.pointers.values()]
+      if (a && b) {
+        current.drag = { kind: 'pinch', distance: distance(a, b), midpoint: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } }
+        current.base = dragStyle ?? style
         setActive('map')
-        setDragStyle({ ...styleRef.current })
       }
-      e.currentTarget.setPointerCapture(e.pointerId)
       return
     }
     const layout = layoutRef.current
     if (!layout) return
     const p = toCanvas(e)
-    const hit = hitTest(layout, p.x, p.y)
-    const handleHit = 28 * dpr
-    const tHandle = { x: layout.textBounds.x + layout.textBounds.width, y: layout.textBounds.y }
-    const mHandle = layout.mapBounds
-      ? { x: layout.mapBounds.x + layout.mapBounds.width, y: layout.mapBounds.y }
-      : null
-    let mode: DragMode = null
-    let initCenter = { x: 0, y: 0 }
-    let initDist = 1
-    if (Math.hypot(p.x - tHandle.x, p.y - tHandle.y) <= handleHit) {
-      mode = 'text-resize'
-      initCenter = {
-        x: layout.textBounds.x + layout.textBounds.width / 2,
-        y: layout.textBounds.y + layout.textBounds.height / 2,
-      }
-      initDist = Math.max(20 * dpr, Math.hypot(p.x - initCenter.x, p.y - initCenter.y))
-    } else if (mHandle && Math.hypot(p.x - mHandle.x, p.y - mHandle.y) <= handleHit) {
-      mode = 'map-resize'
-      initCenter = {
-        x: layout.mapBounds!.x + layout.mapBounds!.width / 2,
-        y: layout.mapBounds!.y + layout.mapBounds!.height / 2,
-      }
-      initDist = Math.max(20 * dpr, Math.hypot(p.x - initCenter.x, p.y - initCenter.y))
-    } else if (hit === 'text') {
-      mode = 'text-move'
-    } else if (hit === 'map') {
-      mode = 'map-move'
-    }
-    if (!mode) {
+    const handle = (['text', 'map'] as const).find((t) => {
+      const box = layout[t]
+      return box && distance(p, { x: box.x + box.width, y: box.y }) <= 28 * dpr
+    })
+    const handleBox = handle ? layout[handle] : null
+    const target = handle ?? hitTest(layout, p.x, p.y)
+    if (!target) {
       setActive(null)
       return
     }
-    e.currentTarget.setPointerCapture(e.pointerId)
-    setActive(mode.startsWith('text') ? 'text' : 'map')
-    setDragStyle({ ...styleRef.current })
-    const pointers = new Map<number, { x: number; y: number }>()
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    dragRef.current = {
-      mode,
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      initStyle: { ...styleRef.current },
-      initCenter,
-      initDist,
-      pointers,
-      pinchDist: 0,
-      pinchCenter: { x: 0, y: 0 },
-      pinchZoom: styleRef.current.mapInternalZoom,
-    }
+    const center = freeCenter(style, target)
+    const drag: Drag | null =
+      handle && handleBox
+        ? { kind: 'resize', target: handle, center: centerOf(handleBox), distance: Math.max(20 * dpr, distance(p, centerOf(handleBox))) }
+        : center && { kind: 'move', target, origin: point, center }
+    if (!drag) return
+    dragRef.current = { drag, base: style, pointers: new Map([[e.pointerId, point]]) }
+    setActive(target)
+    setDragStyle(style)
   }
 
-  function onPointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
-    const drag = dragRef.current
-    const canvas = overlayRef.current
-    if (!drag || !canvas) return
-    const now = performance.now()
-    if (now - lastMoveRef.current < 14 && drag.pointers.size < 2) return
-    lastMoveRef.current = now
-    drag.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    if (drag.pointers.size >= 2) {
-      const pts = Array.from(drag.pointers.values())
-      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
-      const center = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 }
-      if (drag.mode !== 'map-pinch') {
-        drag.mode = 'map-pinch'
-        drag.pinchDist = dist
-        drag.pinchCenter = center
-        drag.pinchZoom = drag.initStyle.mapInternalZoom
-        setActive('map')
+  function onPointerMove(e: PointerEvent<HTMLCanvasElement>) {
+    const state = dragRef.current
+    if (!state || !state.pointers.has(e.pointerId)) return
+    state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    const { drag, base } = state
+    switch (drag.kind) {
+      case 'move': {
+        const rect = e.currentTarget.getBoundingClientRect()
+        const free = {
+          x: clamp(drag.center.x + (e.clientX - drag.origin.x) / rect.width, [0.06, 0.94]),
+          y: clamp(drag.center.y + (e.clientY - drag.origin.y) / rect.height, [0.06, 0.94]),
+        }
+        setDragStyle(withPlacement(base, drag.target, { free }))
+        return
       }
-      const zoom = Math.min(5, Math.max(0.5, drag.pinchZoom * (dist / Math.max(1, drag.pinchDist))))
-      const mapBounds = layoutRef.current?.mapBounds
-      const panX = mapBounds
-        ? drag.initStyle.mapInternalPanX + ((center.x - drag.pinchCenter.x) * dpr) / mapBounds.width
-        : drag.initStyle.mapInternalPanX
-      const panY = mapBounds
-        ? drag.initStyle.mapInternalPanY - ((center.y - drag.pinchCenter.y) * dpr) / mapBounds.height
-        : drag.initStyle.mapInternalPanY
-      setDragStyle({
-        ...drag.initStyle,
-        mapInternalZoom: zoom,
-        mapInternalPanX: Math.min(1.5, Math.max(-1.5, panX)),
-        mapInternalPanY: Math.min(1.5, Math.max(-1.5, panY)),
-      })
-      return
-    }
-    const rect = canvas.getBoundingClientRect()
-    const dx = ((e.clientX - drag.startX) / rect.width) * canvas.width
-    const dy = ((e.clientY - drag.startY) / rect.height) * canvas.height
-    if (drag.mode === 'text-move' || drag.mode === 'map-move') {
-      const b = drag.mode === 'text-move' ? layoutRef.current?.textBounds : layoutRef.current?.mapBounds
-      if (!b) return
-      const init = drag.mode === 'text-move' ? drag.initStyle.textFreePos : drag.initStyle.mapFreePos
-      const centerX = init?.x ?? (b.x + b.width / 2) / canvas.width
-      const centerY = init?.y ?? (b.y + b.height / 2) / canvas.height
-      const nx = Math.min(0.94, Math.max(0.06, centerX + dx / canvas.width))
-      const ny = Math.min(0.94, Math.max(0.06, centerY + dy / canvas.height))
-      if (drag.mode === 'text-move') {
-        setDragStyle({ ...drag.initStyle, textFreePos: { x: nx, y: ny } })
-      } else {
-        setDragStyle({ ...drag.initStyle, mapFreePos: { x: nx, y: ny } })
+      case 'resize': {
+        const ratio = Math.max(1, distance(toCanvas(e), drag.center)) / drag.distance
+        setDragStyle(withPlacement(base, drag.target, { scale: clamp(base[drag.target].scale * ratio, SCALE_RANGE) }))
+        return
       }
-    } else if (drag.mode === 'text-resize' || drag.mode === 'map-resize') {
-      const p = toCanvas(e)
-      const dist = Math.max(1, Math.hypot(p.x - drag.initCenter.x, p.y - drag.initCenter.y))
-      const scale = Math.min(2.5, Math.max(0.5, (drag.mode === 'text-resize' ? drag.initStyle.textScale : drag.initStyle.mapBoxScale) * (dist / drag.initDist)))
-      if (drag.mode === 'text-resize') {
-        setDragStyle({ ...drag.initStyle, textScale: scale })
-      } else {
-        setDragStyle({ ...drag.initStyle, mapBoxScale: scale })
+      case 'pinch': {
+        const [a, b] = [...state.pointers.values()]
+        const box = layoutRef.current?.map
+        if (!a || !b || !box) return
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+        setDragStyle({
+          ...base,
+          zoom: clamp(base.zoom * (distance(a, b) / Math.max(1, drag.distance)), [0.5, 5]),
+          pan: {
+            x: clamp(base.pan.x + ((mid.x - drag.midpoint.x) * dpr) / box.width, [-1.5, 1.5]),
+            y: clamp(base.pan.y - ((mid.y - drag.midpoint.y) * dpr) / box.height, [-1.5, 1.5]),
+          },
+        })
+        return
       }
     }
   }
 
-  function endDrag(e: React.PointerEvent<HTMLCanvasElement>) {
-    const drag = dragRef.current
-    if (drag) {
-      const current = dragStyle ?? drag.initStyle
-      updateStyle({
-        textFreePos: current.textFreePos,
-        mapFreePos: current.mapFreePos,
-        textScale: current.textScale,
-        mapBoxScale: current.mapBoxScale,
-        mapInternalZoom: current.mapInternalZoom,
-        mapInternalPanX: current.mapInternalPanX,
-        mapInternalPanY: current.mapInternalPanY,
-      })
-    }
-    if (drag?.pointers.has(e.pointerId)) drag.pointers.delete(e.pointerId)
-    if (!drag?.pointers.size) {
-      dragRef.current = null
-      setDragStyle(null)
-      setActive(null)
-    }
+  function endDrag(e: PointerEvent<HTMLCanvasElement>) {
+    const state = dragRef.current
+    if (!state) return
+    state.pointers.delete(e.pointerId)
+    if (state.pointers.size) return
+    if (dragStyle) updateStyle(dragStyle)
+    dragRef.current = null
+    setDragStyle(null)
+    setActive(null)
   }
 
   useEffect(() => {
     const canvas = overlayRef.current
     if (!canvas) return
-    const handler = (event: WheelEvent) => {
-      const layout = layoutRef.current
-      if (!layout?.mapBounds) return
-      const rect = canvas.getBoundingClientRect()
-      const x = ((event.clientX - rect.left) / rect.width) * canvas.width
-      const y = ((event.clientY - rect.top) / rect.height) * canvas.height
-      const b = layout.mapBounds
-      if (x < b.x || x > b.x + b.width || y < b.y || y > b.y + b.height) return
+    const onWheel = (event: WheelEvent) => {
+      const box = layoutRef.current?.map
+      const p = toCanvas(event)
+      if (!box || p.x < box.x || p.x > box.x + box.width || p.y < box.y || p.y > box.y + box.height) return
       event.preventDefault()
-      const next = Math.min(5, Math.max(0.5, styleRef.current.mapInternalZoom * Math.exp(-event.deltaY * 0.0015)))
-      updateStyle({ mapInternalZoom: next })
+      const { zoom } = useAppStore.getState().style
+      updateStyle({ zoom: clamp(zoom * Math.exp(-event.deltaY * 0.0015), [0.5, 5]) })
     }
-    canvas.addEventListener('wheel', handler, { passive: false })
-    return () => canvas.removeEventListener('wheel', handler)
-  }, [updateStyle])
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheel)
+  })
+
+  function onKeyDown(e: KeyboardEvent<HTMLCanvasElement>) {
+    const target = active ?? 'text'
+    const step = e.shiftKey ? 0.02 : 0.006
+    const moves: Partial<Record<string, Coord2>> = {
+      ArrowLeft: { x: -step, y: 0 },
+      ArrowRight: { x: step, y: 0 },
+      ArrowUp: { x: 0, y: -step },
+      ArrowDown: { x: 0, y: step },
+    }
+    const resize: Partial<Record<string, number>> = { '+': 0.05, '=': 0.05, '-': -0.05 }
+    const move = moves[e.key]
+    const grow = resize[e.key]
+    const center = freeCenter(style, target)
+    if (move && center) {
+      const free = { x: clamp(center.x + move.x, [0.06, 0.94]), y: clamp(center.y + move.y, [0.06, 0.94]) }
+      updateStyle(withPlacement(style, target, { free }))
+    } else if (grow) {
+      updateStyle(withPlacement(style, target, { scale: clamp(style[target].scale + grow, SCALE_RANGE) }))
+    } else {
+      return
+    }
+    e.preventDefault()
+  }
 
   return (
-    <div
-      ref={stageSlotRef}
-      data-testid="stage-slot"
-      className={cn('absolute inset-4 flex items-center justify-center sm:inset-6', className)}>
-    <div
-      className="relative select-none overflow-hidden rounded-[2rem] bg-muted shadow-2xl shadow-primary/10 ring-1 ring-border/70 checkerboard"
-      style={{ width: stageW, height: stageH }}
-    >
-      <canvas ref={bgRef} className="absolute inset-0 size-full" aria-hidden />
-      <canvas
-        ref={overlayRef}
-        className="absolute inset-0 size-full touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
-        aria-label="透かしプレビュー。ドラッグでテキストと地図を移動できます。矢印キーで移動、+/-で拡大縮小できます。"
-        tabIndex={0}
-        onFocus={() => setActive((current) => current ?? 'text')}
-        onKeyDown={(e) => {
-          const target = active ?? 'text'
-          const b = target === 'text' ? layoutRef.current?.textBounds : layoutRef.current?.mapBounds
-          if (!b) return
-          const step = e.shiftKey ? 0.02 : 0.006
-          const init = target === 'text' ? styleRef.current.textFreePos : styleRef.current.mapFreePos
-          let cx = init?.x ?? (b.x + b.width / 2) / canvasW
-          let cy = init?.y ?? (b.y + b.height / 2) / canvasH
-          if (e.key === 'ArrowLeft') cx -= step
-          else if (e.key === 'ArrowRight') cx += step
-          else if (e.key === 'ArrowUp') cy -= step
-          else if (e.key === 'ArrowDown') cy += step
-          else if (e.key === '+' || e.key === '=') {
-            e.preventDefault()
-            const style = styleRef.current
-            updateStyle(
-              target === 'text'
-                ? { textScale: Math.min(2.5, style.textScale + 0.05) }
-                : { mapBoxScale: Math.min(2.5, style.mapBoxScale + 0.05) },
-            )
-            return
-          } else if (e.key === '-') {
-            e.preventDefault()
-            const style = styleRef.current
-            updateStyle(
-              target === 'text'
-                ? { textScale: Math.max(0.5, style.textScale - 0.05) }
-                : { mapBoxScale: Math.max(0.5, style.mapBoxScale - 0.05) },
-            )
-            return
-          } else {
-            return
-          }
-          e.preventDefault()
-          cx = Math.min(0.94, Math.max(0.06, cx))
-          cy = Math.min(0.94, Math.max(0.06, cy))
-          updateStyle(target === 'text' ? { textFreePos: { x: cx, y: cy } } : { mapFreePos: { x: cx, y: cy } })
-        }}
-      />
-      {activeSource instanceof HTMLVideoElement && (
-        <div className="absolute top-3 right-3 z-20 flex gap-2">
-          <Button
-            variant="secondary"
-            size="icon"
-            className="rounded-full bg-background/80 backdrop-blur"
-            onClick={() => {
-              if (activeSource.paused) {
-                void activeSource.play().catch(() => setPlaying(false))
-              } else {
-                activeSource.pause()
-                setPlaying(false)
-              }
-            }}
-            aria-label={playing ? '一時停止' : '再生'}
-          >
-            {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
-          </Button>
-          <Button
-            variant="secondary"
-            size="icon"
-            className="rounded-full bg-background/80 backdrop-blur"
-            onClick={() => {
-              activeSource.muted = !activeSource.muted
-              setMuted(activeSource.muted)
-            }}
-            aria-label={muted ? 'ミュート解除' : 'ミュート'}
-          >
-            {muted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
-          </Button>
-        </div>
-      )}
-      {!activeSource && (
-        <div className="absolute inset-0 flex items-center justify-center bg-muted/60 text-sm text-muted-foreground">
-          メディアを読み込み中…
-        </div>
-      )}
-    </div>
+    <div ref={slotRef} data-testid="stage-slot" className={cn('absolute inset-4 flex items-center justify-center sm:inset-6', className)}>
+      <div
+        className="checkerboard relative overflow-hidden rounded-[2rem] bg-muted shadow-2xl ring-1 shadow-primary/10 ring-border/70 select-none"
+        style={{ width: stageW, height: stageH }}
+      >
+        <canvas ref={bgRef} className="absolute inset-0 size-full" aria-hidden />
+        <canvas
+          ref={overlayRef}
+          className="absolute inset-0 size-full touch-none focus-visible:ring-2 focus-visible:ring-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          aria-label="透かしプレビュー。ドラッグでテキストと地図を移動できます。矢印キーで移動、+/-で拡大縮小できます。"
+          tabIndex={0}
+          onFocus={() => setActive((current) => current ?? 'text')}
+          onKeyDown={onKeyDown}
+        />
+        {video && (
+          <div className="absolute top-3 right-3 z-20 flex gap-2">
+            <Button
+              variant="secondary"
+              size="icon"
+              className="rounded-full bg-background/80 backdrop-blur"
+              onClick={() => (video.paused ? void video.play().catch(() => setPlaying(false)) : video.pause())}
+              aria-label={playing ? '一時停止' : '再生'}
+            >
+              {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
+            </Button>
+            <Button
+              variant="secondary"
+              size="icon"
+              className="rounded-full bg-background/80 backdrop-blur"
+              onClick={() => setMuted(toggleMuted(video))}
+              aria-label={muted ? 'ミュート解除' : 'ミュート'}
+            >
+              {muted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
+            </Button>
+          </div>
+        )}
+        {!element && (
+          <div className="absolute inset-0 flex items-center justify-center bg-muted/60 text-sm text-muted-foreground">メディアを読み込み中…</div>
+        )}
+      </div>
     </div>
   )
 }

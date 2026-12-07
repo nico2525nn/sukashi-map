@@ -1,296 +1,167 @@
-import type {
-  AirlineEntry,
-  AirportRecord,
-  Coord,
-  PlaceCandidate,
-  RailLineEntry,
-  StationRecord,
-} from '@/types'
 import { formatLatLon } from '@/lib/geo'
+import type { AirlineEntry, AirportRecord, Coord, RailLineEntry, StationRecord } from '@/types'
 
-const curatedPlaces: PlaceCandidate[] = [
-  ['鎌倉', '神奈川県鎌倉市', 35.3192, 139.5467, 'JP'],
-  ['箱根湯本', '神奈川県足柄下郡箱根町', 35.2324, 139.1069, 'JP'],
-  ['江ノ島', '神奈川県藤沢市', 35.2998, 139.4803, 'JP'],
-  ['熱海', '静岡県熱海市', 35.1036, 139.0777, 'JP'],
-  ['河口湖', '山梨県南都留郡富士河口湖町', 35.5171, 138.7518, 'JP'],
-  ['軽井沢', '長野県北佐久郡軽井沢町', 36.3427, 138.6352, 'JP'],
-  ['日光東照宮', '栃木県日光市', 36.7581, 139.5989, 'JP'],
-  ['東京タワー', '東京都港区', 35.6586, 139.7454, 'JP'],
-  ['渋谷スカイ', '東京都渋谷区', 35.6585, 139.7022, 'JP'],
-  ['横浜みなとみらい', '神奈川県横浜市', 35.455, 139.6313, 'JP'],
-  ['京都嵐山', '京都府京都市', 35.0116, 135.6767, 'JP'],
-  ['天橋立', '京都府宮津市', 35.57, 135.1917, 'JP'],
-  ['淡路島', '兵庫県淡路市', 34.5947, 135.0203, 'JP'],
-  ['しまなみ海道（尾道）', '広島県尾道市', 34.4048, 133.1932, 'JP'],
-  ['出雲大社', '島根県出雲市', 35.402, 132.6854, 'JP'],
-  ['阿蘇草千里', '熊本県阿蘇市', 32.8851, 131.0518, 'JP'],
-  ['別府温泉', '大分県別府市', 33.2795, 131.4975, 'JP'],
-  ['美ら海水族館', '沖縄県国頭郡本部町', 26.6943, 127.8779, 'JP'],
-  ['小樽運河', '北海道小樽市', 43.1994, 141.0018, 'JP'],
-  ['知床五湖', '北海道斜里郡斜里町', 44.1228, 145.0805, 'JP'],
-  ['Honolulu', 'Hawaii, United States', 21.3069, -157.8583, 'US'],
-  ['San Francisco', 'California, United States', 37.7749, -122.4194, 'US'],
-  ['New York', 'New York, United States', 40.7128, -74.006, 'US'],
-  ['London St Pancras', 'United Kingdom', 51.5319, -0.1263, 'GB'],
-  ['Paris Gare du Nord', 'France', 48.8809, 2.3553, 'FR'],
-  ['Taipei Main Station', 'Taiwan', 25.0478, 121.517, 'TW'],
-  ['Seoul Station', 'South Korea', 37.5547, 126.9707, 'KR'],
-].map(([name, subtitle, latitude, longitude, countryCode]) => ({
-  name: name as string,
-  subtitle: subtitle as string,
-  latitude: latitude as number,
-  longitude: longitude as number,
-  countryCode: countryCode as string,
-}))
-
-let airlinesPromise: Promise<AirlineEntry[]> | null = null
-let airportsPromise: Promise<AirportRecord[]> | null = null
-let stationsPromise: Promise<StationRecord[]> | null = null
-let linesPromise: Promise<RailLineEntry[]> | null = null
-
-function loadJson<T>(path: string): Promise<T> {
-  return fetch(path).then((res) => {
-    if (!res.ok) throw new Error(`failed to load ${path}`)
-    return res.json() as Promise<T>
-  })
+export interface PlaceCandidate {
+  name: string
+  subtitle: string
+  coord: Coord
 }
 
-export function loadAirlines(): Promise<AirlineEntry[]> {
-  airlinesPromise ??= loadJson<AirlineEntry[]>(`${import.meta.env.BASE_URL}data/airlines.json`).catch((err) => {
-    airlinesPromise = null
-    throw err
-  })
-  return airlinesPromise
+const curatedPlaces: PlaceCandidate[] = (
+  [
+    ['鎌倉', '神奈川県鎌倉市', 35.3192, 139.5467],
+    ['箱根湯本', '神奈川県足柄下郡箱根町', 35.2324, 139.1069],
+    ['江ノ島', '神奈川県藤沢市', 35.2998, 139.4803],
+    ['熱海', '静岡県熱海市', 35.1036, 139.0777],
+    ['河口湖', '山梨県南都留郡富士河口湖町', 35.5171, 138.7518],
+    ['軽井沢', '長野県北佐久郡軽井沢町', 36.3427, 138.6352],
+    ['日光東照宮', '栃木県日光市', 36.7581, 139.5989],
+    ['東京タワー', '東京都港区', 35.6586, 139.7454],
+    ['渋谷スカイ', '東京都渋谷区', 35.6585, 139.7022],
+    ['横浜みなとみらい', '神奈川県横浜市', 35.455, 139.6313],
+    ['京都嵐山', '京都府京都市', 35.0116, 135.6767],
+    ['天橋立', '京都府宮津市', 35.57, 135.1917],
+    ['淡路島', '兵庫県淡路市', 34.5947, 135.0203],
+    ['しまなみ海道（尾道）', '広島県尾道市', 34.4048, 133.1932],
+    ['出雲大社', '島根県出雲市', 35.402, 132.6854],
+    ['阿蘇草千里', '熊本県阿蘇市', 32.8851, 131.0518],
+    ['別府温泉', '大分県別府市', 33.2795, 131.4975],
+    ['美ら海水族館', '沖縄県国頭郡本部町', 26.6943, 127.8779],
+    ['小樽運河', '北海道小樽市', 43.1994, 141.0018],
+    ['知床五湖', '北海道斜里郡斜里町', 44.1228, 145.0805],
+    ['Honolulu', 'Hawaii, United States', 21.3069, -157.8583],
+    ['San Francisco', 'California, United States', 37.7749, -122.4194],
+    ['New York', 'New York, United States', 40.7128, -74.006],
+    ['London St Pancras', 'United Kingdom', 51.5319, -0.1263],
+    ['Paris Gare du Nord', 'France', 48.8809, 2.3553],
+    ['Taipei Main Station', 'Taiwan', 25.0478, 121.517],
+    ['Seoul Station', 'South Korea', 37.5547, 126.9707],
+  ] as const
+).map(([name, subtitle, lat, lon]) => ({ name, subtitle, coord: { lat, lon } }))
+
+const POPULAR_AIRPORTS = ['HND', 'NRT', 'KIX', 'ITM', 'OKA', 'CTS', 'FUK', 'NGO', 'LAX', 'JFK', 'LHR', 'CDG', 'HNL', 'SIN', 'ICN']
+const LIMIT = 24
+
+async function fetchJson<T>(url: string | URL, timeoutMs = 10_000): Promise<T> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+  if (!res.ok) throw new Error(`${String(url)}: ${res.status}`)
+  return (await res.json()) as T
 }
+
+/** A bundled JSON list, fetched once; failures are forgotten so a retry can succeed. */
+function bundled<T>(name: string): () => Promise<T[]> {
+  let promise: Promise<T[]> | null = null
+  return () => {
+    promise ??= fetchJson<T[]>(`${import.meta.env.BASE_URL}data/${name}.json`).catch((err: unknown) => {
+      promise = null
+      throw err
+    })
+    return promise
+  }
+}
+
+const loadAirlines = bundled<AirlineEntry>('airlines')
+const loadAirports = bundled<AirportRecord>('airports')
+const loadStations = bundled<StationRecord>('stations')
+export const loadRailLines = bundled<RailLineEntry>('rail_lines')
+
+const matches = (query: string, ...fields: string[]) => fields.some((field) => field.toUpperCase().includes(query))
 
 export async function searchAirlines(query: string): Promise<AirlineEntry[]> {
-  const list = await loadAirlines()
   const q = query.trim().toUpperCase()
-  if (!q) return list.slice(0, 30)
-  return list
-    .filter(
-      (a) =>
-        a.code.includes(q) ||
-        a.shortName.toUpperCase().includes(q) ||
-        a.fullName.toUpperCase().includes(q),
-    )
-    .slice(0, 30)
-}
-
-export async function findAirportByIata(code: string): Promise<AirportRecord | null> {
-  const list = await loadAirports()
-  const c = code.trim().toUpperCase()
-  return list.find((a) => a.iata === c) ?? null
-}
-
-export function loadAirports(): Promise<AirportRecord[]> {
-  airportsPromise ??= loadJson<AirportRecord[]>(`${import.meta.env.BASE_URL}data/airports.json`).catch((err) => {
-    airportsPromise = null
-    throw err
-  })
-  return airportsPromise
-}
-
-export function loadStations(): Promise<StationRecord[]> {
-  stationsPromise ??= loadJson<StationRecord[]>(`${import.meta.env.BASE_URL}data/stations.json`).catch((err) => {
-    stationsPromise = null
-    throw err
-  })
-  return stationsPromise
-}
-
-export function loadRailLines(): Promise<RailLineEntry[]> {
-  linesPromise ??= loadJson<RailLineEntry[]>(`${import.meta.env.BASE_URL}data/rail_lines.json`).catch((err) => {
-    linesPromise = null
-    throw err
-  })
-  return linesPromise
+  return (await loadAirlines()).filter((a) => matches(q, a.code, a.shortName, a.fullName)).slice(0, 30)
 }
 
 export async function searchAirports(query: string): Promise<AirportRecord[]> {
-  const list = await loadAirports()
   const q = query.trim().toUpperCase()
-  if (!q) {
-    return list
-      .filter((a) => ['HND', 'NRT', 'KIX', 'ITM', 'OKA', 'CTS', 'FUK', 'NGO', 'LAX', 'JFK', 'LHR', 'CDG', 'HNL', 'SIN', 'ICN'].includes(a.iata))
-      .slice(0, 20)
-  }
-  return list
-    .filter(
-      (a) =>
-        a.iata.includes(q) ||
-        a.icao.includes(q) ||
-        a.name.toUpperCase().includes(q) ||
-        a.city.toUpperCase().includes(q),
-    )
-    .slice(0, 24)
+  const list = await loadAirports()
+  return q ? list.filter((a) => matches(q, a.iata, a.icao, a.name, a.city)).slice(0, LIMIT) : list.filter((a) => POPULAR_AIRPORTS.includes(a.iata))
 }
 
-export async function searchStations(
-  query: string,
-  lineFilter = '',
-  companyFilter = '',
-): Promise<StationRecord[]> {
-  const list = await loadStations()
-  const q = query.trim()
-  const line = lineFilter.trim()
-  const company = companyFilter.trim()
-  const base = list.filter(
-    (s) => (!line || s.line === line) && (!company || s.company === company),
-  )
-  if (!q) return base.slice(0, 24)
-  return base
-    .filter((s) => s.name.includes(q) || s.line.includes(q) || s.company.includes(q))
-    .slice(0, 24)
+export async function findAirportByIata(code: string): Promise<AirportRecord | null> {
+  const c = code.trim().toUpperCase()
+  return (await loadAirports()).find((a) => a.iata === c) ?? null
+}
+
+/** Stations of the chosen line and operator only; never mixes same-name lines of other companies. */
+export async function searchStations(query: string, line: string, company: string): Promise<StationRecord[]> {
+  const q = query.trim().toUpperCase()
+  return (await loadStations())
+    .filter((s) => (!line.trim() || s.line === line.trim()) && (!company.trim() || s.company === company.trim()))
+    .filter((s) => matches(q, s.name, s.line, s.company))
+    .slice(0, LIMIT)
 }
 
 export async function searchRailLines(query: string): Promise<RailLineEntry[]> {
-  const list = await loadRailLines()
-  const q = query.trim()
-  if (!q) return list.slice(0, 24)
-  return list.filter((l) => l.line.includes(q) || l.company.includes(q)).slice(0, 24)
+  const q = query.trim().toUpperCase()
+  return (await loadRailLines()).filter((l) => matches(q, l.line, l.company)).slice(0, LIMIT)
 }
 
-export async function searchPlaces(
-  query: string,
-  biasLat: number | null = null,
-  biasLon: number | null = null,
-): Promise<PlaceCandidate[]> {
-  const q = query.trim()
-  const local = q
-    ? curatedPlaces.filter((p) => p.name.includes(q) || p.subtitle.includes(q))
-    : curatedPlaces.slice(0, 18)
-  if (!q) return local
+interface PhotonResponse {
+  features?: { geometry?: { coordinates?: [number, number] }; properties?: Record<string, string | undefined> }[]
+}
 
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const controller = new AbortController()
-    timer = setTimeout(() => controller.abort(), 4500)
-    const url = new URL('https://photon.komoot.io/api/')
-    url.searchParams.set('q', q)
-    url.searchParams.set('limit', '12')
-    if (biasLat != null && biasLon != null) {
-      url.searchParams.set('lat', String(biasLat))
-      url.searchParams.set('lon', String(biasLon))
-    }
-    const res = await fetch(url, { signal: controller.signal })
-    if (!res.ok) throw new Error(String(res.status))
-    const json = (await res.json()) as {
-      features?: Array<{
-        geometry?: { coordinates?: [number, number] }
-        properties?: Record<string, string>
-      }>
-    }
-    const remote = (json.features ?? []).flatMap((f) => {
-      const coords = f.geometry?.coordinates
-      if (!coords) return []
-      const props = f.properties ?? {}
-      const name = props.name || props.city || ''
-      if (!name) return []
-      const subtitle = [props.city, props.state, props.country]
-        .filter((v, i, arr) => v && v !== name && arr.indexOf(v) === i)
-        .join(', ')
-      return [{
-        name,
-        subtitle,
-        latitude: coords[1],
-        longitude: coords[0],
-        countryCode: (props.countrycode ?? '').toUpperCase(),
-      }]
-    })
-    const seen = new Set<string>()
-    return [...local, ...remote].filter((p) => {
-      const key = `${p.name}:${p.latitude.toFixed(2)}:${p.longitude.toFixed(2)}`
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    }).slice(0, 20)
-  } catch {
-    return local
-  } finally {
-    if (timer) clearTimeout(timer)
+/** Curated places plus Photon geocoding; falls back to the curated list offline. */
+export async function searchPlaces(query: string, bias: Coord | null): Promise<PlaceCandidate[]> {
+  const q = query.trim()
+  const local = curatedPlaces.filter((p) => matches(q.toUpperCase(), p.name, p.subtitle))
+  if (!q) return local.slice(0, 18)
+  const url = new URL('https://photon.komoot.io/api/')
+  url.searchParams.set('q', q)
+  url.searchParams.set('limit', '12')
+  if (bias) {
+    url.searchParams.set('lat', String(bias.lat))
+    url.searchParams.set('lon', String(bias.lon))
   }
+  const json = await fetchJson<PhotonResponse>(url, 4500).catch((): PhotonResponse => ({}))
+  const remote = (json.features ?? []).flatMap((f): PlaceCandidate[] => {
+    const [lon, lat] = f.geometry?.coordinates ?? []
+    const props = f.properties ?? {}
+    const name = props.name ?? props.city ?? ''
+    if (lon == null || lat == null || !name) return []
+    const subtitle = [...new Set([props.city, props.state, props.country])].filter((v) => v && v !== name).join(', ')
+    return [{ name, subtitle, coord: { lat, lon } }]
+  })
+  const unique = new Map([...local, ...remote].map((p) => [`${p.name}:${p.coord.lat.toFixed(2)}:${p.coord.lon.toFixed(2)}`, p]))
+  return [...unique.values()].slice(0, 20)
 }
 
 let lastNominatim = 0
 const reverseCache = new Map<string, string>()
 
-export async function reverseGeocode(lat: number, lon: number): Promise<string> {
-  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`
+/** Region / country label for a coordinate, rate-limited to Nominatim's 1 request per second. */
+export async function reverseGeocode(coord: Coord): Promise<string> {
+  const key = `${coord.lat.toFixed(4)},${coord.lon.toFixed(4)}`
   const cached = reverseCache.get(key)
   if (cached) return cached
-  const wait = Math.max(0, 1100 - (Date.now() - lastNominatim))
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, 1100 - (Date.now() - lastNominatim))))
   lastNominatim = Date.now()
-  const result = await reverseGeocodeUncached(lat, lon)
-  reverseCache.set(key, result)
-  return result
+  const url = new URL('https://nominatim.openstreetmap.org/reverse')
+  for (const [k, v] of Object.entries({ format: 'jsonv2', lat: coord.lat, lon: coord.lon, zoom: 14, addressdetails: 1, 'accept-language': 'ja,en' })) {
+    url.searchParams.set(k, String(v))
+  }
+  const json = await fetchJson<{ display_name?: string; address?: Record<string, string | undefined> }>(url, 4500).catch(() => null)
+  const a = json?.address ?? {}
+  const region = a.state ?? a.province ?? a.region ?? a.city ?? a.town ?? a.village
+  const label =
+    [region, a.country].filter(Boolean).join(', ') ||
+    json?.display_name?.split(',').slice(0, 2).join(', ') ||
+    formatLatLon(coord)
+  reverseCache.set(key, label)
+  return label
 }
 
-async function reverseGeocodeUncached(lat: number, lon: number): Promise<string> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const controller = new AbortController()
-    timer = setTimeout(() => controller.abort(), 4500)
-    const url = new URL('https://nominatim.openstreetmap.org/reverse')
-    url.searchParams.set('format', 'jsonv2')
-    url.searchParams.set('lat', String(lat))
-    url.searchParams.set('lon', String(lon))
-    url.searchParams.set('zoom', '14')
-    url.searchParams.set('addressdetails', '1')
-    url.searchParams.set('accept-language', 'ja,en')
-    const res = await fetch(url, { signal: controller.signal })
-    if (!res.ok) throw new Error(String(res.status))
-    const json = (await res.json()) as { display_name?: string; address?: Record<string, string> }
-    if (json.address) {
-      const a = json.address
-      const region = a.state || a.province || a.region || a.city || a.town || a.village
-      const country = a.country
-      if (region || country) return [region, country].filter(Boolean).join(', ')
-    }
-    return json.display_name?.split(',').slice(0, 2).join(', ') || formatLatLon(lat, lon, 5)
-  } catch {
-    return formatLatLon(lat, lon, 5)
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
+/**
+ * OSRM driving route. The photo is used as a waypoint only when it does not create
+ * a detour longer than 145% of the direct chord (kept in sync with Android).
+ */
+const gap = (a: Coord, b: Coord) => Math.hypot(a.lat - b.lat, a.lon - b.lon)
 
-export async function fetchDrivingRoute(
-  dep: Coord,
-  dest: Coord,
-  via?: Coord | null,
-): Promise<Coord[][]> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const controller = new AbortController()
-    timer = setTimeout(() => controller.abort(), 8000)
-    const chord = Math.hypot(dest.lat - dep.lat, dest.lon - dep.lon)
-    const viaToDep = via ? Math.hypot(via.lat - dep.lat, via.lon - dep.lon) : 0
-    const viaToDest = via ? Math.hypot(via.lat - dest.lat, via.lon - dest.lon) : 0
-    // Keep in sync with Android RoutingAndPlaceService.fetchDrivingRoute:
-    // use the photo as a waypoint only when it does not create a large detour.
-    const useVia =
-      via != null &&
-      viaToDep > 0.01 &&
-      viaToDest > 0.01 &&
-      viaToDep + viaToDest <= chord * 1.45
-    const waypoints = useVia
-      ? `${dep.lon},${dep.lat};${via!.lon},${via!.lat};${dest.lon},${dest.lat}`
-      : `${dep.lon},${dep.lat};${dest.lon},${dest.lat}`
-    const url = `https://router.project-osrm.org/route/v1/driving/${waypoints}?overview=full&geometries=geojson`
-    const res = await fetch(url, { signal: controller.signal })
-    if (!res.ok) throw new Error(String(res.status))
-    const json = (await res.json()) as {
-      routes?: Array<{ geometry?: { coordinates?: [number, number][] } }>
-    }
-    const coords = json.routes?.[0]?.geometry?.coordinates
-    if (!coords?.length) return []
-    return [coords.map(([lon, lat]) => ({ lon, lat }))]
-  } catch {
-    return []
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
+export async function fetchDrivingRoute(dep: Coord, dest: Coord, via: Coord | null): Promise<Coord[][]> {
+  const useVia = via != null && gap(via, dep) > 0.01 && gap(via, dest) > 0.01 && gap(via, dep) + gap(via, dest) <= gap(dep, dest) * 1.45
+  const waypoints = (useVia ? [dep, via, dest] : [dep, dest]).map((p) => `${p.lon},${p.lat}`).join(';')
+  const url = `https://router.project-osrm.org/route/v1/driving/${waypoints}?overview=full&geometries=geojson`
+  const json = await fetchJson<{ routes?: { geometry?: { coordinates?: [number, number][] } }[] }>(url, 8000).catch(() => null)
+  const coords = json?.routes?.[0]?.geometry?.coordinates ?? []
+  return coords.length ? [coords.map(([lon, lat]) => ({ lon, lat }))] : []
 }

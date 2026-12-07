@@ -3,8 +3,14 @@ import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
-import { useIsCoarsePointer, useIsMobile, useIsShortLandscape } from '@/hooks/use-media-query'
+import { useSheetLayout, type SheetLayout } from '@/hooks/use-media-query'
 import { cn } from '@/lib/utils'
+
+const SHEET_PADDING: Record<SheetLayout, string> = {
+  bottom: 'max(1rem, env(safe-area-inset-right))',
+  side: 'calc(25rem + 1rem)',
+  'side-compact': 'calc(min(20rem, 70vw) + 1rem)',
+}
 
 interface TopBarProps {
   onPick: () => void
@@ -15,11 +21,7 @@ export function TopBar({ onPick, onCamera }: TopBarProps) {
   const media = useAppStore((s) => s.media)
   const openSheet = useUiStore((s) => s.openSheet)
   const sheet = useUiStore((s) => s.sheet)
-  const isMobile = useIsMobile()
-  const shortLandscape = useIsShortLandscape()
-  const coarse = useIsCoarsePointer()
-  const compactSideOpen = shortLandscape && coarse && sheet != null
-  const sideSheetOpen = sheet != null && (!isMobile || shortLandscape)
+  const layout = useSheetLayout()
 
   return (
     <header className="sticky top-0 z-40 border-b border-border/50 bg-background/80 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
@@ -28,11 +30,7 @@ export function TopBar({ onPick, onCamera }: TopBarProps) {
         className="mx-auto flex h-16 w-full max-w-7xl items-center justify-between px-4 sm:px-6"
         style={{
           paddingLeft: 'max(1rem, env(safe-area-inset-left))',
-          paddingRight: sideSheetOpen
-            ? compactSideOpen
-              ? 'calc(min(20rem, 70vw) + 1rem)'
-              : 'calc(25rem + 1rem)'
-            : 'max(1rem, env(safe-area-inset-right))',
+          paddingRight: sheet ? SHEET_PADDING[layout] : SHEET_PADDING.bottom,
         }}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -60,7 +58,7 @@ export function TopBar({ onPick, onCamera }: TopBarProps) {
         <div className="flex flex-1 items-center justify-center">
           <h1 className={cn(
             'whitespace-nowrap text-base leading-5 font-bold tracking-tight min-[360px]:text-[22px] min-[360px]:leading-7',
-            compactSideOpen && 'hidden',
+            sheet && layout === 'side-compact' && 'hidden',
           )}>Sukashi Map</h1>
         </div>
         <div className="flex flex-1 items-center justify-end">

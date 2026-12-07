@@ -17,7 +17,8 @@ interface RailGeometry {
   chains: string[]
 }
 
-function distanceKm(a: { lon: number; lat: number }, b: { lon: number; lat: number }) {
+function distanceKm(a: { lon: number; lat: number } | undefined, b: { lon: number; lat: number } | undefined) {
+  if (!a || !b) return Infinity
   return (
     Math.hypot(
       (a.lon - b.lon) * Math.cos(((a.lat + b.lat) / 2) * (Math.PI / 180)),
@@ -31,7 +32,7 @@ function routeFor(lineName: string, company: string, dep: { lon: number; lat: nu
   const line = lines.find((entry) => entry.line === lineName && entry.company === company)
   expect(line?.geometryKey, `${company} ${lineName}`).toBeTruthy()
   const geometry = JSON.parse(
-    readFileSync(`${dataDir}rail_geometry/${line!.geometryKey}.json`, 'utf8'),
+    readFileSync(`${dataDir}rail_geometry/${line?.geometryKey ?? 'missing'}.json`, 'utf8'),
   ) as RailGeometry
   return selectRouteFromChains(
     geometry.chains.map((chain) => decodePolyline(chain)),
@@ -49,8 +50,8 @@ describe('selectRouteFromChains', () => {
     const chain = [tokyo, yokohama, atami]
     const route = selectRouteFromChains([chain], tokyo, atami)
     expect(route).toHaveLength(1)
-    expect(route[0][0]).toBe(tokyo)
-    expect(route[0][route[0].length - 1]).toBe(atami)
+    expect(route[0]?.[0]).toBe(tokyo)
+    expect(route[0]?.at(-1)).toBe(atami)
   })
 
   it('stitches the fragments on the shortest path instead of returning every branch', () => {

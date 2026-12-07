@@ -5,10 +5,8 @@ import { Segmented } from '@/components/segmented'
 import { SheetShell } from '@/components/sheets/sheet-shell'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { Badge } from '@/components/ui/badge'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
-import type { ExportFormat, ThemeMode } from '@/types'
 
 export function SettingsSheet() {
   const sheet = useUiStore((s) => s.sheet)
@@ -29,13 +27,10 @@ export function SettingsSheet() {
         <SectionCard title="外観">
           <Segmented
             ariaLabel="テーマ"
-            options={[
-              { value: 'SYSTEM', label: 'システム', icon: <Globe2 className="size-3.5" /> },
-              { value: 'LIGHT', label: 'ライト', icon: <Sun className="size-3.5" /> },
-              { value: 'DARK', label: 'ダーク', icon: <Moon className="size-3.5" /> },
-            ]}
+            labels={{ SYSTEM: 'システム', LIGHT: 'ライト', DARK: 'ダーク' }}
+            icons={{ SYSTEM: <Globe2 className="size-3.5" />, LIGHT: <Sun className="size-3.5" />, DARK: <Moon className="size-3.5" /> }}
             value={settings.themeMode}
-            onValueChange={(themeMode) => updateSettings({ themeMode: themeMode as ThemeMode })}
+            onChange={(themeMode) => updateSettings({ themeMode })}
           />
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -54,24 +49,10 @@ export function SettingsSheet() {
           <p className="text-sm font-medium">デフォルト形式</p>
           <Segmented
             ariaLabel="デフォルトの書き出し形式"
-            options={[
-              { value: 'JPEG_95', label: 'JPEG 95%' },
-              { value: 'PNG_LOSSLESS', label: 'PNG 無劣化' },
-            ]}
+            labels={{ JPEG_95: 'JPEG 95%', PNG_LOSSLESS: 'PNG 無劣化' }}
             value={settings.exportFormat}
-            onValueChange={(exportFormat) =>
-              updateSettings({ exportFormat: exportFormat as ExportFormat })
-            }
+            onChange={(exportFormat) => updateSettings({ exportFormat })}
           />
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-sm font-medium">HDR情報を保持</p>
-              <p className="text-xs text-muted-foreground">
-                PNG/JPEGのHDRゲインマップ保持はブラウザ未対応です
-              </p>
-            </div>
-            <Badge variant="secondary">未対応</Badge>
-          </div>
           <p className="text-xs text-muted-foreground">
             動画はブラウザの対応状況に応じて MP4 / WebM を自動選択します。
           </p>

@@ -292,7 +292,7 @@ async function verifyElementControls(browser) {
   await page.waitForTimeout(300)
   const persisted = await page.evaluate(() => {
     const raw = localStorage.getItem('sukashi-map-web')
-    return raw ? JSON.parse(raw)?.state?.style?.titleScale ?? null : null
+    return raw ? JSON.parse(raw)?.state?.style?.sizes?.title ?? null : null
   })
   await page.getByRole('button', { name: '閉じる' }).click()
   await page.waitForTimeout(200)
@@ -517,7 +517,7 @@ for (const [label, result] of Object.entries(elementControls.results)) {
   if (Number(result.resetValue) !== 1) findings.push(`element control ${label} did not reset to 100% (${result.resetValue})`)
 }
 if (Number(elementControls.persisted) !== 2.5) {
-  findings.push(`element control titleScale did not persist at 250% (${elementControls.persisted})`)
+  findings.push(`element control sizes.title did not persist at 250% (${elementControls.persisted})`)
 }
 if (Number(elementControls.stepValue) !== 0.51) {
   findings.push(`element control step is ${elementControls.stepValue}, expected 0.01`)

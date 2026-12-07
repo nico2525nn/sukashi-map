@@ -4,55 +4,30 @@ import {
   defaultCropFrame,
   defaultOverlayStyle,
   defaultTransportInfo,
-  normalizeOverlayStyle,
   type AppSettings,
   type CropFrameSettings,
   type MediaAsset,
   type OverlayStyle,
   type StylePreset,
   type TransportInfo,
-  type TransportMode,
 } from '@/types'
 
-const defaultPresets: StylePreset[] = [
-  {
-    id: 'classic_sukashi',
-    name: 'Sukashi Classic (Outfit)',
-    style: { ...defaultOverlayStyle },
-  },
-  {
-    id: 'rail_amber',
-    name: 'Shinkansen Amber (Barlow)',
-    style: {
-      ...defaultOverlayStyle,
-      font: 'barlow',
-      routeColor: '#ffb900',
-      textCorner: 'TOP_LEFT',
-      mapCorner: 'TOP_RIGHT',
-    },
-  },
-  {
-    id: 'kaisei_mincho',
-    name: 'Kaisei 旅情明朝',
-    style: {
-      ...defaultOverlayStyle,
-      font: 'kaisei-tokumin',
-      routeColor: '#d83b01',
-      textCorner: 'BOTTOM_LEFT',
-      mapCorner: 'TOP_RIGHT',
-    },
-  },
-  {
-    id: 'white_frame_ink',
-    name: 'White Frame Ink',
-    style: {
-      ...defaultOverlayStyle,
-      font: 'dm-sans',
-      textColor: '#1a1a1a',
-      routeColor: '#0078d7',
-      borderColor: '#1a1a1a',
-    },
-  },
+const preset = (id: string, name: string, patch: Partial<OverlayStyle>): StylePreset => ({
+  id,
+  name,
+  style: { ...defaultOverlayStyle, ...patch },
+})
+
+const corners = (text: OverlayStyle['text']['corner'], map: OverlayStyle['map']['corner']) => ({
+  text: { ...defaultOverlayStyle.text, corner: text },
+  map: { ...defaultOverlayStyle.map, corner: map },
+})
+
+const builtInPresets: StylePreset[] = [
+  preset('classic_sukashi', 'Sukashi Classic (Outfit)', {}),
+  preset('rail_amber', 'Shinkansen Amber (Barlow)', { font: 'barlow', routeColor: '#ffb900', ...corners('TOP_LEFT', 'TOP_RIGHT') }),
+  preset('kaisei_mincho', 'Kaisei 旅情明朝', { font: 'kaisei-tokumin', routeColor: '#d83b01', ...corners('BOTTOM_LEFT', 'TOP_RIGHT') }),
+  preset('white_frame_ink', 'White Frame Ink', { font: 'dm-sans', textColor: '#1a1a1a', routeColor: '#0078d7', borderColor: '#1a1a1a' }),
 ]
 
 const defaultSettings: AppSettings = {
@@ -62,21 +37,22 @@ const defaultSettings: AppSettings = {
   autoLocationEnabled: true,
 }
 
-interface AppState {
+export interface AppState {
   media: MediaAsset | null
   info: TransportInfo
   style: OverlayStyle
   crop: CropFrameSettings
   settings: AppSettings
+  /** Recent transport entries without photo, date or route. */
   history: TransportInfo[]
   presets: StylePreset[]
-  /** Bumped whenever committed info or the active media changes. */
+  /** Bumped on every committed info or media change; async writers compare it. */
   infoRevision: number
-  setMedia: (media: MediaAsset | null) => void
-  updateInfo: (patch: Partial<TransportInfo>) => void
-  /** Writes only if the revision still matches; returns whether it wrote. */
-  updateInfoIfRevision: (revision: number, patch: Partial<TransportInfo>) => boolean
-  applyInfo: (next: TransportInfo, saveToHistory?: boolean) => number
+  /** Replaces the media, resetting crop and everything tied to the old photo. */
+  setMedia: (media: MediaAsset, photo: Pick<TransportInfo, 'photo' | 'date' | 'time'>) => number
+  setInfo: (info: TransportInfo, record?: boolean) => number
+  /** Applies [update] only if nothing changed the info since [revision]; returns the new revision. */
+  updateInfoIf: (revision: number, update: (info: TransportInfo) => TransportInfo) => number | null
   updateStyle: (patch: Partial<OverlayStyle>) => void
   resetLayout: () => void
   updateCrop: (patch: Partial<CropFrameSettings>) => void
@@ -84,130 +60,123 @@ interface AppState {
   updateSettings: (patch: Partial<AppSettings>) => void
   savePreset: (name: string) => void
   deletePreset: (id: string) => void
-  recordHistory: (info: TransportInfo) => void
-  clearHistory: (mode?: TransportMode) => void
+  clearHistory: () => void
 }
 
-function compactHistory(history: TransportInfo[], entry: TransportInfo): TransportInfo[] {
-  const sameMode = history
-    .filter((h) => h.mode === entry.mode && JSON.stringify(h) !== JSON.stringify(entry))
-    .slice(0, 4)
-  const otherModes = history.filter((h) => h.mode !== entry.mode).slice(0, 15)
-  return [entry, ...sameMode, ...otherModes].slice(0, 20)
+function remember(history: TransportInfo[], entry: TransportInfo): TransportInfo[] {
+  const key = JSON.stringify(entry)
+  const others = history.filter((h) => JSON.stringify(h) !== key)
+  const sameMode = others.filter((h) => h.mode === entry.mode).slice(0, 4)
+  return [entry, ...sameMode, ...others.filter((h) => h.mode !== entry.mode)].slice(0, 20)
 }
 
-function mergePresets(old: StylePreset[] | undefined): StylePreset[] {
-  const byId = new Map<string, StylePreset>()
-  for (const preset of defaultPresets) {
-    byId.set(preset.id, { ...preset, style: normalizeOverlayStyle(preset.style) })
+/** Fields of the pre-v4 flat style; only what migration needs. */
+interface LegacyStyle {
+  font?: OverlayStyle['font']
+  textColor?: string
+  routeColor?: string
+  borderColor?: string
+  showMap?: boolean
+  showOriginPlaneBadge?: boolean
+  textCorner?: OverlayStyle['text']['corner']
+  mapCorner?: OverlayStyle['map']['corner']
+  textScale?: number
+  mapBoxScale?: number
+}
+
+export function migrateStyle(old: LegacyStyle = {}): OverlayStyle {
+  const d = defaultOverlayStyle
+  const {
+    font = d.font,
+    textColor = d.textColor,
+    routeColor = d.routeColor,
+    borderColor = d.borderColor,
+    showMap = d.showMap,
+    showOriginPlaneBadge = d.showOriginPlaneBadge,
+    textCorner = d.text.corner,
+    mapCorner = d.map.corner,
+    textScale = 1,
+    mapBoxScale = 1,
+  } = old
+  return {
+    ...d,
+    font,
+    textColor,
+    routeColor,
+    borderColor,
+    showMap,
+    showOriginPlaneBadge,
+    text: { corner: textCorner, free: null, scale: textScale },
+    map: { corner: mapCorner, free: null, scale: mapBoxScale },
   }
-  for (const preset of old ?? []) {
-    byId.set(preset.id, { ...preset, style: normalizeOverlayStyle(preset.style) })
-  }
-  return Array.from(byId.values())
 }
 
 export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
       media: null,
-      info: defaultTransportInfo,
+      info: defaultTransportInfo(),
       style: defaultOverlayStyle,
       crop: defaultCropFrame,
       settings: defaultSettings,
       history: [],
-      presets: defaultPresets,
+      presets: builtInPresets,
       infoRevision: 0,
-      setMedia: (media) =>
-        set((s) => {
-          if (s.media?.url && s.media.url !== media?.url) URL.revokeObjectURL(s.media.url)
-          return { media, infoRevision: s.infoRevision + 1 }
-        }),
-      updateInfo: (patch) =>
-        set((s) => ({
-          info: { ...s.info, ...patch },
-          infoRevision: s.infoRevision + 1,
-        })),
-      updateInfoIfRevision: (revision, patch) => {
-        const s = get()
-        if (s.infoRevision !== revision) return false
-        set({ info: { ...s.info, ...patch }, infoRevision: s.infoRevision + 1 })
-        return true
+      setMedia: (media, photo) => {
+        const { media: old, info, infoRevision } = get()
+        if (old && old.url !== media.url) URL.revokeObjectURL(old.url)
+        set({ media, crop: defaultCropFrame, info: { ...info, ...photo, route: [] }, infoRevision: infoRevision + 1 })
+        return infoRevision + 1
       },
-      applyInfo: (next, saveToHistory = true) => {
+      setInfo: (info, record = false) => {
         const revision = get().infoRevision + 1
-        set({ info: next, infoRevision: revision })
-        if (saveToHistory) get().recordHistory(next)
+        const entry: TransportInfo = { ...structuredClone(info), route: [], photo: { ...info.photo, coord: null, name: '' } }
+        set((s) => ({ info, infoRevision: revision, history: record ? remember(s.history, entry) : s.history }))
         return revision
+      },
+      updateInfoIf: (revision, update) => {
+        const { info, infoRevision } = get()
+        if (infoRevision !== revision) return null
+        set({ info: update(info), infoRevision: revision + 1 })
+        return revision + 1
       },
       updateStyle: (patch) => set((s) => ({ style: { ...s.style, ...patch } })),
       resetLayout: () =>
         set((s) => ({
           style: {
             ...s.style,
-            textFreePos: null,
-            mapFreePos: null,
-            textScale: 1,
-            titleScale: 1,
-            subtitleScale: 1,
-            locationScale: 1,
-            dateScale: 1,
-            mapBoxScale: 1,
-            mapInternalZoom: 1,
-            mapInternalPanX: 0,
-            mapInternalPanY: 0,
+            text: { ...s.style.text, free: null, scale: 1 },
+            map: { ...s.style.map, free: null, scale: 1 },
+            sizes: defaultOverlayStyle.sizes,
+            zoom: 1,
+            pan: { x: 0, y: 0 },
           },
         })),
       updateCrop: (patch) => set((s) => ({ crop: { ...s.crop, ...patch } })),
-      resetCrop: () => set({ crop: { ...defaultCropFrame } }),
+      resetCrop: () => set({ crop: defaultCropFrame }),
       updateSettings: (patch) => set((s) => ({ settings: { ...s.settings, ...patch } })),
-      savePreset: (name) => {
-        const { style, presets } = get()
-        const preset: StylePreset = {
-          id: `custom_${Date.now()}`,
-          name: name.trim() || 'My Preset',
-          style: { ...style },
-        }
-        set({ presets: [...presets, preset] })
-      },
-      deletePreset: (id) =>
+      savePreset: (name) =>
         set((s) => ({
-          presets: id.startsWith('custom_')
-            ? s.presets.filter((p) => p.id !== id)
-            : s.presets,
+          presets: [...s.presets, { id: `custom_${Date.now()}`, name: name.trim() || 'My Preset', style: s.style }],
         })),
-      recordHistory: (entry) =>
-        set((s) => ({
-          history: compactHistory(s.history, {
-            ...structuredClone(entry),
-            routePolylines: [],
-            photoLat: null,
-            photoLon: null,
-          }),
-        })),
-      clearHistory: (mode) =>
-        set((s) => ({
-          history: mode ? s.history.filter((h) => h.mode !== mode) : [],
-        })),
+      deletePreset: (id) => set((s) => ({ presets: s.presets.filter((p) => p.id !== id || !id.startsWith('custom_')) })),
+      clearHistory: () => set({ history: [] }),
     }),
     {
       name: 'sukashi-map-web',
-      version: 3,
+      version: 4,
+      // v4 restructured info and style; old history entries are dropped.
       migrate: (persisted) => {
-        const old = persisted as Partial<AppState>
+        const old = persisted as { style?: LegacyStyle; settings?: Partial<AppSettings>; presets?: { id: string; name: string; style?: LegacyStyle }[] }
+        const custom = (old.presets ?? []).filter((p) => p.id.startsWith('custom_'))
         return {
-          style: normalizeOverlayStyle(old.style),
+          style: migrateStyle(old.style),
           settings: { ...defaultSettings, ...old.settings },
-          history: old.history ?? [],
-          presets: mergePresets(old.presets),
+          history: [],
+          presets: [...builtInPresets, ...custom.map((p) => ({ id: p.id, name: p.name, style: migrateStyle(p.style) }))],
         }
       },
-      partialize: (s) => ({
-        style: s.style,
-        settings: s.settings,
-        history: s.history.map((h) => ({ ...h, routePolylines: [] })),
-        presets: s.presets,
-      }),
+      partialize: (s) => ({ style: s.style, settings: s.settings, history: s.history, presets: s.presets }),
     },
   ),
 )

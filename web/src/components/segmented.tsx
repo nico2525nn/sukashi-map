@@ -1,59 +1,41 @@
 import type { ReactNode } from 'react'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
-import { cn } from '@/lib/utils'
-
-export interface SegmentOption<T extends string> {
-  value: T
-  label: string
-  icon?: ReactNode
-}
+import { CORNER_LABELS, type Corner } from '@/types'
 
 interface SegmentedProps<T extends string> {
   value: T
-  options: readonly SegmentOption<T>[]
-  onValueChange: (value: T) => void
-  className?: string
-  itemClassName?: string
-  ariaLabel?: string
+  labels: Record<T, string>
+  icons?: Record<T, ReactNode>
+  onChange: (value: T) => void
+  ariaLabel: string
 }
 
-export function Segmented<T extends string>({
-  value,
-  options,
-  onValueChange,
-  className,
-  itemClassName,
-  ariaLabel,
-}: SegmentedProps<T>) {
+export function Segmented<T extends string>({ value, labels, icons, onChange, ariaLabel }: SegmentedProps<T>) {
+  const keys = Object.keys(labels) as T[]
   return (
     <ToggleGroup
       type="single"
       value={value}
-      onValueChange={(next) => {
-        onValueChange((next || value) as T)
-      }}
+      onValueChange={(next) => onChange(keys.find((key) => key === next) ?? value)}
       variant="outline"
       spacing={1}
-      style={{ width: '100%' }}
       aria-label={ariaLabel}
-      className={cn(
-        'flex w-full items-stretch rounded-full border-0 bg-secondary/70 p-1',
-        className,
-      )}
+      className="flex w-full items-stretch rounded-full border-0 bg-secondary/70 p-1"
     >
-      {options.map((option) => (
+      {keys.map((key) => (
         <ToggleGroupItem
-          key={option.value}
-          value={option.value}
-          className={cn(
-            'h-11 min-w-0 flex-1 basis-0 justify-center gap-1 rounded-full border-0 bg-transparent px-1 text-xs font-medium text-muted-foreground shadow-none data-[state=on]:bg-primary data-[state=on]:text-primary-foreground sm:h-10 sm:gap-1.5 sm:px-2 sm:text-sm',
-            itemClassName,
-          )}
+          key={key}
+          value={key}
+          className="h-11 min-w-0 flex-1 basis-0 justify-center gap-1 rounded-full border-0 bg-transparent px-1 text-xs font-medium text-muted-foreground shadow-none data-[state=on]:bg-primary data-[state=on]:text-primary-foreground sm:h-10 sm:gap-1.5 sm:px-2 sm:text-sm"
         >
-          <span className="hidden shrink-0 sm:inline-flex">{option.icon}</span>
-          <span className="truncate">{option.label}</span>
+          {icons && <span className="hidden shrink-0 sm:inline-flex">{icons[key]}</span>}
+          <span className="truncate">{labels[key]}</span>
         </ToggleGroupItem>
       ))}
     </ToggleGroup>
   )
+}
+
+export function CornerPicker({ value, onChange, ariaLabel }: { value: Corner; onChange: (corner: Corner) => void; ariaLabel: string }) {
+  return <Segmented ariaLabel={ariaLabel} labels={CORNER_LABELS} value={value} onChange={onChange} />
 }

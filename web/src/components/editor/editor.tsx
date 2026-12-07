@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { FloatingToolbar } from '@/components/editor/floating-toolbar'
+import type { MapState } from '@/App'
+import { FloatingToolbar, type ExportRequest } from '@/components/editor/floating-toolbar'
 import { PreviewStage } from '@/components/editor/preview-stage'
 import { RouteChip } from '@/components/editor/route-chip'
 import { CropSheet } from '@/components/sheets/crop-sheet'
@@ -11,170 +12,130 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
 import { useMediaElement } from '@/hooks/use-media-element'
-import { useIsCoarsePointer, useIsMobile, useIsShortLandscape } from '@/hooks/use-media-query'
-import {
-  canExportVideo,
-  canvasToBlob,
-  compositeToCanvas,
-  downloadBlob,
-  effectiveAspect,
-  exportFilename,
-  exportVideo,
-  shareOrDownload,
-} from '@/lib/export'
-import { EMPTY_MAP_DATASETS, type MapDatasets } from '@/lib/map-data'
+import { useSheetLayout, type SheetLayout } from '@/hooks/use-media-query'
+import { canExportVideo, deliver, effectiveAspect, exportFilename, exportImage, exportVideo, type OverlayParams } from '@/lib/export'
 import { loadOverlayFont, overlayText } from '@/lib/fonts'
+import { EMPTY_MAP_DATASETS, type MapDatasets } from '@/lib/map-data'
+import { disposeVideo, hiddenVideo } from '@/lib/media'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
-import type { ExportFormat } from '@/types'
+import type { ExportFormat, MediaAsset } from '@/types'
 
-interface EditorProps {
-  datasets: MapDatasets | null
-  mapReady: boolean
-  mapError?: boolean
-  renderKey?: number
-  onRetryMap?: () => void
+/** Room the editor leaves for an open side sheet. */
+const SHEET_SHIFT: Record<SheetLayout, { content: string; stage: string }> = {
+  bottom: { content: '', stage: '' },
+  side: { content: 'md:pr-[25rem]', stage: 'md:right-[25rem]' },
+  'side-compact': { content: 'pr-[min(20rem,70vw)]', stage: 'right-[min(20rem,70vw)] md:right-[min(20rem,70vw)]' },
 }
 
-export function Editor({ datasets, mapReady, mapError = false, renderKey = 0, onRetryMap }: EditorProps) {
-  const media = useAppStore((s) => s.media)
+interface EditorProps {
+  media: MediaAsset
+  datasets: MapDatasets | null
+  mapState: MapState
+  renderKey: number
+  onRetryMap: () => void
+}
+
+async function loadedVideo(url: string): Promise<HTMLVideoElement> {
+  const video = hiddenVideo(url)
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('動画の読み込みがタイムアウトしました')), 10_000)
+    video.onloadedmetadata = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    video.onerror = () => {
+      clearTimeout(timer)
+      reject(new Error('動画を読み込めませんでした'))
+    }
+  }).catch((err: unknown) => {
+    disposeVideo(video)
+    throw err
+  })
+  return video
+}
+
+/** Renders the composited media and hands it to the share sheet or a download. */
+interface ExportJob {
+  media: MediaAsset
+  request: ExportRequest
+  params: OverlayParams
+  defaultFormat: ExportFormat
+  onProgress: (progress: number) => void
+  signal: AbortSignal
+}
+
+async function runExport({ media, request, params, defaultFormat, onProgress, signal }: ExportJob): Promise<string> {
+  if (media.type === 'video') {
+    const video = await loadedVideo(media.url)
+    try {
+      const result = await exportVideo({ video, ...params, onProgress, signal })
+      const status = await deliver(result.blob, exportFilename(result.extension), request.share)
+      const audioNote = result.audioCaptureFailed ? '（音声を取得できませんでした）' : ''
+      return `${statusMessage(status, result.extension)}${audioNote}`
+    } finally {
+      disposeVideo(video)
+    }
+  }
+  const format = request.format ?? defaultFormat
+  const image = new Image()
+  image.src = media.url
+  await image.decode()
+  const ext = format === 'PNG_LOSSLESS' ? 'png' : 'jpg'
+  const status = await deliver(await exportImage(image, format, params), exportFilename(ext), request.share)
+  return statusMessage(status, ext)
+}
+
+function statusMessage(status: Awaited<ReturnType<typeof deliver>>, ext: string): string {
+  switch (status) {
+    case 'shared':
+      return '共有メニューを開きました'
+    case 'cancelled':
+      return '共有をキャンセルしました'
+    case 'downloaded':
+      return `${ext.toUpperCase()} を保存しました`
+  }
+}
+
+export function Editor({ media, datasets, mapState, renderKey, onRetryMap }: EditorProps) {
   const info = useAppStore((s) => s.info)
   const style = useAppStore((s) => s.style)
   const crop = useAppStore((s) => s.crop)
-  const settings = useAppStore((s) => s.settings)
+  const exportFormat = useAppStore((s) => s.settings.exportFormat)
+  const resetLayout = useAppStore((s) => s.resetLayout)
   const openSheet = useUiStore((s) => s.openSheet)
   const sheet = useUiStore((s) => s.sheet)
-  const isMobile = useIsMobile()
-  const shortLandscape = useIsShortLandscape()
-  const coarse = useIsCoarsePointer()
-  const compactSide = shortLandscape && coarse
-  const sideSheet = !isMobile || shortLandscape
-  const sheetShift = sideSheet && sheet
-    ? compactSide
-      ? 'pr-[min(20rem,70vw)]'
-      : 'md:pr-[25rem]'
-    : ''
-  const stageShift = sideSheet && sheet
-    ? compactSide
-      ? 'right-[min(20rem,70vw)] md:right-[min(20rem,70vw)]'
-      : 'md:right-[25rem]'
-    : ''
-  const compactSheetOpen = isMobile && !shortLandscape && (sheet === 'style' || sheet === 'crop')
-  const { image, video, error: mediaError } = useMediaElement(media)
-  useEffect(() => {
-    if (mediaError) toast.error(mediaError)
-  }, [mediaError])
-  const [exporting, setExporting] = useState(false)
+  const layout = useSheetLayout()
+  const shift = sheet ? SHEET_SHIFT[layout] : SHEET_SHIFT.bottom
+  const compactSide = sheet != null && layout === 'side-compact'
+  const compactSheetOpen = layout === 'bottom' && (sheet === 'style' || sheet === 'crop')
+  const { element, error } = useMediaElement(media)
+  const [progress, setProgress] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const [progress, setProgress] = useState(0)
-
-  if (!media) return null
-
-  const asset = media
+  const isVideo = media.type === 'video'
   const mapDatasets = datasets ?? EMPTY_MAP_DATASETS
-  const source = asset.type === 'image' ? image : video
-  const aspect = effectiveAspect(crop, asset.width, asset.height)
 
-  async function loadImage(url: string): Promise<HTMLImageElement> {
-    const img = new Image()
-    img.src = url
-    await img.decode()
-    return img
-  }
+  useEffect(() => {
+    if (error) toast.error(error)
+  }, [error])
 
-  async function exportCurrent(format: ExportFormat, share: boolean) {
-    if (!mapReady) {
-      toast.info(mapError ? '地図データを読み込めませんでした。再試行してください' : '地図データを準備中です')
+  async function onExport(request: ExportRequest) {
+    if (mapState.kind === 'loading' || mapState.kind === 'error') {
+      toast.info(mapState.kind === 'error' ? '地図データを読み込めませんでした。再試行してください' : '地図データを準備中です')
       return
     }
-    if (asset.type === 'video' && !canExportVideo()) {
+    if (isVideo && !canExportVideo()) {
       toast.error('このブラウザは動画の書き出しに対応していません')
       return
     }
-    setExporting(true)
-    setProgress(0)
-    await loadOverlayFont(style.font, overlayText(info)).catch(() => undefined)
     const controller = new AbortController()
     abortRef.current = controller
-    let exportUrl: string | null = null
-    let exportVideoEl: HTMLVideoElement | null = null
+    setProgress(0)
     try {
-      if (asset.type === 'video') {
-        exportUrl = asset.file ? URL.createObjectURL(asset.file) : null
-        const el = document.createElement('video')
-        exportVideoEl = el
-        el.muted = true
-        el.playsInline = true
-        el.preload = 'auto'
-        el.style.position = 'fixed'
-        el.style.left = '-10000px'
-        el.style.width = '1px'
-        el.style.height = '1px'
-        el.style.opacity = '0'
-        document.body.appendChild(el)
-        const ready = new Promise<void>((resolve, reject) => {
-          const timer = window.setTimeout(() => reject(new Error('動画の読み込みがタイムアウトしました')), 10_000)
-          el.onloadedmetadata = () => {
-            window.clearTimeout(timer)
-            resolve()
-          }
-          el.onerror = () => {
-            window.clearTimeout(timer)
-            reject(new Error('動画を読み込めませんでした'))
-          }
-        })
-        el.src = exportUrl ?? asset.url
-        await ready
-        const result = await exportVideo({
-          video: el,
-          info,
-          style,
-          crop,
-          datasets: mapDatasets,
-          onProgress: setProgress,
-          signal: controller.signal,
-        })
-        const name = exportFilename(result.extension)
-        const audioNote = result.audioCaptureFailed ? '（音声を取得できませんでした）' : ''
-        if (share) {
-          const status = await shareOrDownload(result.blob, name, result.mime)
-          if (status === 'cancelled') {
-            toast.success('共有をキャンセルしました')
-          } else {
-            const message =
-              status === 'shared' ? '共有メニューを開きました' : `${result.extension.toUpperCase()} を保存しました`
-            toast.success(`${message}${audioNote}`)
-          }
-        } else {
-          downloadBlob(result.blob, name)
-          toast.success(`${result.extension.toUpperCase()} を保存しました${audioNote}`)
-        }
-      } else {
-        const img = await loadImage(asset.url)
-        const canvas = compositeToCanvas({
-          source: img,
-          sourceWidth: img.naturalWidth,
-          sourceHeight: img.naturalHeight,
-          background: format === 'JPEG_95' ? '#ffffff' : null,
-          info,
-          style,
-          crop,
-          datasets: mapDatasets,
-        })
-        const blob = await canvasToBlob(canvas, format)
-        if (!blob) throw new Error('画像を書き出せませんでした')
-        const ext = format === 'PNG_LOSSLESS' ? 'png' : 'jpg'
-        const mime = format === 'PNG_LOSSLESS' ? 'image/png' : 'image/jpeg'
-        const name = exportFilename(ext)
-        if (share) {
-          const status = await shareOrDownload(blob, name, mime)
-          toast.success(status === 'shared' ? '共有メニューを開きました' : status === 'cancelled' ? '共有をキャンセルしました' : `${ext.toUpperCase()} を保存しました`)
-        } else {
-          downloadBlob(blob, name)
-          toast.success(`${ext.toUpperCase()} を保存しました`)
-        }
-      }
+      await loadOverlayFont(style.font, overlayText(info)).catch(() => undefined)
+      const params = { info, style, crop, datasets: mapDatasets }
+      toast.success(await runExport({ media, request, params, defaultFormat: exportFormat, onProgress: setProgress, signal: controller.signal }))
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         toast.info('書き出しをキャンセルしました')
@@ -183,96 +144,87 @@ export function Editor({ datasets, mapReady, mapError = false, renderKey = 0, on
         toast.error(err instanceof Error ? err.message : '書き出しに失敗しました')
       }
     } finally {
-      exportVideoEl?.remove()
-      if (exportUrl) URL.revokeObjectURL(exportUrl)
       abortRef.current = null
-      setExporting(false)
-      setProgress(0)
+      setProgress(null)
     }
   }
 
   return (
-    <div className={cn('flex min-h-0 flex-1 flex-col', compactSide && sheet ? 'pb-0' : 'pb-24')}>
-      <RouteChip info={info} onClick={() => openSheet('info')} className={sheetShift} />
-      {!mapReady && (
-        <div className="mx-auto mt-1 flex items-center gap-2 rounded-full border border-border/70 bg-card/80 px-3 py-1 text-xs text-muted-foreground">
-          {mapError ? '地図データを読み込めませんでした' : '地図データを準備中…'}
-          {mapError && onRetryMap && (
-            <Button variant="ghost" size="sm" className="px-3 rounded-full" onClick={onRetryMap}>
-              再試行
-            </Button>
-          )}
-        </div>
-      )}
+    <div className={cn('flex min-h-0 flex-1 flex-col', compactSide ? 'pb-0' : 'pb-24')}>
+      <RouteChip info={info} onClick={() => openSheet('info')} className={shift.content} />
+      <MapStatusChip state={mapState} onRetry={onRetryMap} />
       <div
         className={cn(
-          "relative flex min-h-0 flex-1 items-center justify-center px-3 pb-2 sm:px-6",
-          sheetShift,
-          compactSheetOpen &&
-            (datasets
-              ? "max-md:max-h-[calc(50dvh-8.5rem)]"
-              : "max-md:max-h-[calc(50dvh-11rem)]"),
+          'relative flex min-h-0 flex-1 items-center justify-center px-3 pb-2 sm:px-6',
+          shift.content,
+          compactSheetOpen && 'max-md:max-h-[calc(50dvh-8.5rem)]',
         )}
       >
         <PreviewStage
           key={media.url}
-          media={media}
-          source={source}
-          aspect={aspect}
+          element={element}
+          aspect={effectiveAspect(crop, media.width, media.height)}
           datasets={mapDatasets}
           renderKey={renderKey}
-          className={stageShift}
+          className={shift.stage}
         />
       </div>
       {!compactSheetOpen && (
-        <div className={cn("hidden flex-col items-center gap-2 px-6 pb-4 text-center [@media(min-height:520px)]:flex", sheetShift)}>
+        <div className={cn('hidden flex-col items-center gap-2 px-6 pb-4 text-center [@media(min-height:520px)]:flex', shift.content)}>
+          <p className="text-xs leading-5 text-muted-foreground">テキスト・地図をドラッグ / 右上のハンドルでサイズ変更</p>
           <p className="text-xs leading-5 text-muted-foreground">
-            テキスト・地図をドラッグ / 右上のハンドルでサイズ変更
-          </p>
-          <p className="text-xs leading-5 text-muted-foreground">
-            元画像 {asset.width} × {asset.height}
+            元画像 {media.width} × {media.height}
           </p>
         </div>
       )}
-      {!(compactSide && sheet) && (
+      {!compactSide && (
         <FloatingToolbar
-          isVideo={asset.type === 'video'}
-          onOpenInfo={() => openSheet('info')}
-          onOpenStyle={() => openSheet('style')}
-          onOpenCrop={() => openSheet('crop')}
-          onShare={() => void exportCurrent(settings.exportFormat, true)}
-          onSave={() => void exportCurrent(settings.exportFormat, false)}
-          onSaveFormat={(format) => void exportCurrent(format, false)}
-          onSaveVideo={() => void exportCurrent(settings.exportFormat, false)}
-          onResetLayout={() => useAppStore.getState().resetLayout()}
-          disabled={exporting || !mapReady}
-          className={sheetShift}
+          isVideo={isVideo}
+          disabled={progress != null || mapState.kind === 'loading' || mapState.kind === 'error'}
+          className={shift.content}
+          onOpen={openSheet}
+          onExport={(request) => void onExport(request)}
+          onResetLayout={resetLayout}
         />
       )}
       <InfoSheet />
       <StyleSheet />
       <CropSheet />
-      {exporting && (
-        <div role="status" aria-live="polite" aria-busy="true" className="fixed inset-0 z-[70] flex items-center justify-center bg-background/70 backdrop-blur-sm">
-          <Card className="w-[min(20rem,calc(100vw-2rem))] items-center gap-4 rounded-3xl border-0 p-6 shadow-2xl">
-            <Loader2 className="size-10 animate-spin text-primary" />
-            <div className="w-full space-y-2 text-center">
-              <p className="text-sm font-semibold">
-                {asset.type === 'video' ? '動画を書き出し中…' : '画像を保存中…'}
-              </p>
-              {asset.type === 'video' && <Progress value={progress * 100} />}
-              <p className="text-xs leading-5 text-muted-foreground">
-                このままタブを閉じずにお待ちください。タブを切り替えると動画が乱れる場合があります。
-              </p>
-              {asset.type === 'video' && (
-                <Button variant="outline" size="sm" className="rounded-full" onClick={() => abortRef.current?.abort()}>
-                  キャンセル
-                </Button>
-              )}
-            </div>
-          </Card>
-        </div>
+      {progress != null && <ExportProgress isVideo={isVideo} progress={progress} onCancel={() => abortRef.current?.abort()} />}
+    </div>
+  )
+}
+
+function MapStatusChip({ state, onRetry }: { state: MapState; onRetry: () => void }) {
+  if (state.kind !== 'loading' && state.kind !== 'error') return null
+  return (
+    <div className="mx-auto mt-1 flex items-center gap-2 rounded-full border border-border/70 bg-card/80 px-3 py-1 text-xs text-muted-foreground">
+      {state.kind === 'error' ? '地図データを読み込めませんでした' : '地図データを準備中…'}
+      {state.kind === 'error' && (
+        <Button variant="ghost" size="sm" className="rounded-full px-3" onClick={onRetry}>
+          再試行
+        </Button>
       )}
+    </div>
+  )
+}
+
+function ExportProgress({ isVideo, progress, onCancel }: { isVideo: boolean; progress: number; onCancel: () => void }) {
+  return (
+    <div role="status" aria-live="polite" aria-busy="true" className="fixed inset-0 z-[70] flex items-center justify-center bg-background/70 backdrop-blur-sm">
+      <Card className="w-[min(20rem,calc(100vw-2rem))] items-center gap-4 rounded-3xl border-0 p-6 shadow-2xl">
+        <Loader2 className="size-10 animate-spin text-primary" />
+        <div className="w-full space-y-2 text-center">
+          <p className="text-sm font-semibold">{isVideo ? '動画を書き出し中…' : '画像を保存中…'}</p>
+          {isVideo && <Progress value={progress * 100} />}
+          <p className="text-xs leading-5 text-muted-foreground">このままタブを閉じずにお待ちください。タブを切り替えると動画が乱れる場合があります。</p>
+          {isVideo && (
+            <Button variant="outline" size="sm" className="rounded-full" onClick={onCancel}>
+              キャンセル
+            </Button>
+          )}
+        </div>
+      </Card>
     </div>
   )
 }

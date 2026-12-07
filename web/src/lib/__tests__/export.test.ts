@@ -96,17 +96,13 @@ function fakeStream() {
 
 function fakeCanvas() {
   const stream = fakeStream()
-  return {
+  const canvas = {
     width: 0,
     height: 0,
-    getContext: () => ({
-      clearRect: vi.fn(),
-      fillRect: vi.fn(),
-      drawImage: vi.fn(),
-      fillStyle: '',
-    }),
+    getContext: () => ({ canvas, clearRect: vi.fn(), fillRect: vi.fn(), drawImage: vi.fn(), fillStyle: '' }),
     captureStream: () => stream,
   }
+  return canvas
 }
 
 class FakeHtmlCanvasElement {
@@ -138,7 +134,7 @@ afterEach(() => {
 
 const options = (video = fakeVideo()) => ({
   video,
-  info: defaultTransportInfo,
+  info: defaultTransportInfo(),
   style: defaultOverlayStyle,
   crop: defaultCropFrame,
   datasets: EMPTY_MAP_DATASETS,

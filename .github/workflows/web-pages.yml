@@ -43,9 +43,6 @@ jobs:
             echo "Generated assets are stale or untracked" >&2
             exit 1
           fi
-      - name: Rust geometry tests
-        working-directory: web
-        run: cargo test --manifest-path wasm/geo-core/Cargo.toml
       - name: Test
         working-directory: web
         run: |
