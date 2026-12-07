@@ -15,7 +15,7 @@ import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ANDROID_ASSETS = ROOT / "app" / "src" / "main" / "assets"
+MAP_SOURCES = ROOT / "data" / "maps"
 WEB_DATA = ROOT / "web" / "public" / "data"
 SCALE = 1000
 
@@ -72,7 +72,7 @@ def encode_ring(ring: list[list[float]]) -> list[int]:
 
 
 def build(source: str, target: str, epsilon: float) -> None:
-    rings = json.loads((ANDROID_ASSETS / source).read_text())
+    rings = json.loads((MAP_SOURCES / source).read_text())
     source_points = sum(len(ring) for ring in rings)
     simplified = []
     kept_points = 0

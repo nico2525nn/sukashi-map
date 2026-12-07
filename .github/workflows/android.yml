@@ -11,6 +11,8 @@ on:
       - 'gradle.properties'
       - 'gradlew'
       - 'scripts/verify-release-signing.sh'
+      - 'scripts/build-android-map-bin.py'
+      - 'data/maps/**'
       - '.github/workflows/android.yml'
   pull_request:
     paths:
@@ -20,6 +22,8 @@ on:
       - 'gradle.properties'
       - 'gradlew'
       - 'scripts/verify-release-signing.sh'
+      - 'scripts/build-android-map-bin.py'
+      - 'data/maps/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
@@ -40,6 +44,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v5
+      - name: Binary map assets are up to date
+        run: python3 scripts/build-android-map-bin.py --check
       - name: Unit tests and debug build
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
       - name: Rust geometry tests

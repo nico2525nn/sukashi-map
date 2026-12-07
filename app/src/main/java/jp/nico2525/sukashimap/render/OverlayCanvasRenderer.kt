@@ -210,7 +210,11 @@ object OverlayCanvasRenderer {
         info: TransportInfo,
         repo: MapVectorRepository
     ): MapDatasetSlice {
-        val pts = collectFocusPoints(info)
+        // Region choice uses only the anchors (start / end / photo GPS), like the Web.
+        // Testing every route vertex against high-res coastlines cost 60-200 ms per
+        // edit and cannot change the answer for routes between two Japanese anchors.
+        val pts = listOfNotNull(info.startCoord(), info.endCoord(), info.currentGpsCoord())
+            .ifEmpty { collectFocusPoints(info) }
         if (pts.isEmpty()) {
             return MapDatasetSlice(primaryCoastline = repo.getJapanCoastline())
         }
@@ -634,6 +638,7 @@ object OverlayCanvasRenderer {
 
         val scratchPath = Path()
 
+
         fun drawRings(rings: List<PackedRing>, width: Float, colorArgb: Int, withHalo: Boolean, closePolys: Boolean = false) {
             strokePaint.strokeWidth = width
             strokePaint.color = colorArgb
@@ -885,7 +890,7 @@ object OverlayCanvasRenderer {
             return false
         }
 
-        if (closePoly && ring.isClosedPolygon && !jumped && ring.pointCount >= 3) {
+        if (closePoly && ring.isClosedPolygon && !jumped && n >= 3) {
             outPath.close()
         }
         return !jumped
