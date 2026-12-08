@@ -129,7 +129,7 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
     fun openMedia(uri: Uri, fromCamera: Boolean = false, onReady: () -> Unit = {}) {
         listOf(mediaJob, infoJob, geoJob, cropJob).forEach { it?.cancel() }
         mediaJob = viewModelScope.launch {
-            _state.update { it.copy(busy = Busy.LOADING) }
+            _state.update { it.copy(busy = Busy.LOADING, routing = false) }
             val loaded = load(uri)
             if (loaded == null) {
                 _state.update { it.copy(busy = null) }
