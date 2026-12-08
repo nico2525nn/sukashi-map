@@ -43,8 +43,8 @@ android {
         applicationId = "jp.nico2525.sukashimap"
         minSdk = 29
         targetSdk = 37
-        versionCode = 15
-        versionName = "0.4.0-pre1"
+        versionCode = 16
+        versionName = "0.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
