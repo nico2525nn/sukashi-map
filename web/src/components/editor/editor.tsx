@@ -79,11 +79,8 @@ async function runExport({ media, request, params, defaultFormat, onProgress, si
     }
   }
   const format = request.format ?? defaultFormat
-  const image = new Image()
-  image.src = media.url
-  await image.decode()
   const ext = format === 'PNG_LOSSLESS' ? 'png' : 'jpg'
-  const status = await deliver(await exportImage(image, format, params), exportFilename(ext), request.share)
+  const status = await deliver(await exportImage(media.image, format, params), exportFilename(ext), request.share)
   return statusMessage(status, ext)
 }
 

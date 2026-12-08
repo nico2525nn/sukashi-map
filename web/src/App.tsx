@@ -10,7 +10,7 @@ import { isMediaFile } from '@/lib/media'
 import { openMedia } from '@/lib/open-media'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
-import { mapAnchorPoints } from '@/types'
+import { mapAnchorPoints, type Coord } from '@/types'
 
 const Editor = lazy(() => import('@/components/editor/editor').then((m) => ({ default: m.Editor })))
 const CameraDialog = lazy(() => import('@/components/sheets/camera-dialog').then((m) => ({ default: m.CameraDialog })))
@@ -28,6 +28,18 @@ const ACCENTS = {
   light: { primary: 'oklch(0.48 0.1 265)', ring: 'oklch(0.55 0.1 265)' },
   dark: { primary: 'oklch(0.78 0.1 265)', ring: 'oklch(0.7 0.1 265)' },
 } as const
+
+/**
+ * Starts everything opening media will need (editor code, EXIF parser, map data)
+ * as soon as the user shows intent, so it overlaps the file dialog / drag.
+ */
+function warmUp(points: Coord[]) {
+  void import('@/components/editor/editor')
+  void import('exifr')
+  ensureMapDatasetsFor(points)
+    .then((datasets) => import('@/lib/renderer').then(({ prewarmMap }) => prewarmMap(datasets)))
+    .catch(() => undefined)
+}
 
 function openFiles(files: FileList) {
   const file = Array.from(files).find(isMediaFile)
@@ -93,8 +105,14 @@ export default function App() {
     root.style.setProperty('--ring', accent?.ring ?? '')
   }, [dark, settings.dynamicColor])
 
-  const pick = () => inputRef.current?.click()
-  const openCamera = () => setCameraOpen(true)
+  const pick = () => {
+    warmUp(mapPoints)
+    inputRef.current?.click()
+  }
+  const openCamera = () => {
+    warmUp(mapPoints)
+    setCameraOpen(true)
+  }
 
   return (
     <TooltipProvider delayDuration={250}>
@@ -102,6 +120,7 @@ export default function App() {
         className="flex min-h-dvh flex-col"
         onDragEnter={(e) => {
           e.preventDefault()
+          if (!dragging) warmUp(mapPoints)
           setDragging(true)
         }}
         onDragOver={(e) => e.preventDefault()}

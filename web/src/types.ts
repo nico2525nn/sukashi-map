@@ -127,14 +127,16 @@ export interface AppSettings {
   autoLocationEnabled: boolean
 }
 
-export interface MediaAsset {
+interface MediaBase {
   url: string
   name: string
-  type: 'image' | 'video'
   width: number
   height: number
-  file: File | null
+  file: File
 }
+
+/** Images carry their decoded element so the editor, crop sheet and export never re-decode. */
+export type MediaAsset = (MediaBase & { type: 'image'; image: HTMLImageElement }) | (MediaBase & { type: 'video' })
 
 export interface AirportRecord {
   iata: string

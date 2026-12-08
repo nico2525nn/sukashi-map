@@ -2,12 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { Pause, Play, Volume2, VolumeX } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { MediaElement } from '@/hooks/use-media-element'
-import { drawFramedSource } from '@/lib/export'
+import { computeCropRect, drawFramedSource } from '@/lib/export'
 import type { MapDatasets } from '@/lib/map-data'
 import { createMapLayer, hitTest, renderOverlay, type OverlayLayout, type Rect, type Target } from '@/lib/renderer'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store/app-store'
-import { withPlacement, type Coord2, type OverlayStyle } from '@/types'
+import { withPlacement, type Coord2, type CropFrameSettings, type OverlayStyle } from '@/types'
 
 interface PreviewStageProps {
   element: MediaElement | null
@@ -62,17 +62,17 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
   const layoutRef = useRef<OverlayLayout | null>(null)
   const mapLayer = useRef(createMapLayer())
   const dragRef = useRef<{ drag: Drag; base: OverlayStyle; pointers: Map<number, Coord2> } | null>(null)
-  const [slot, setSlot] = useState({ w: 1, h: 1 })
+  const [slot, setSlot] = useState<{ w: number; h: number } | null>(null)
   const [active, setActive] = useState<Target | null>(null)
   const [dragStyle, setDragStyle] = useState<OverlayStyle | null>(null)
   const [playing, setPlaying] = useState(true)
   const [muted, setMuted] = useState(true)
   const [idleTick, setIdleTick] = useState(0)
-  const lastChange = useRef(0)
+  const lastChange = useRef(-Infinity)
   const effective = dragStyle ?? style
   const video = element instanceof HTMLVideoElement ? element : null
 
-  const stageW = Math.max(1, Math.min(slot.w, slot.h * aspect))
+  const stageW = slot ? Math.max(1, Math.min(slot.w, slot.h * aspect)) : 1
   const stageH = Math.max(1, stageW / aspect)
   const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1, Math.sqrt(12_000_000 / (stageW * stageH))))
   const canvasW = Math.max(1, Math.round(stageW * dpr))
@@ -81,9 +81,15 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
   useLayoutEffect(() => {
     const el = slotRef.current
     if (!el) return
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setSlot({ w: Math.max(1, entry.contentRect.width), h: Math.max(1, entry.contentRect.height) })
-    })
+    // Measure synchronously so the first paint already has the real size;
+    // the observer only tracks later resizes.
+    const measure = () => {
+      const r = el.getBoundingClientRect()
+      const next = { w: Math.max(1, r.width), h: Math.max(1, r.height) }
+      setSlot((prev) => (prev?.w === next.w && prev.h === next.h ? prev : next))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
     observer.observe(el)
     return () => observer.disconnect()
   }, [])
@@ -97,18 +103,16 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
     }
   }, [video])
 
+  // Video frames are copied into a canvas; photos are a CSS-cropped <img> (see FramedImage),
+  // which the browser decodes and rasterizes off the main thread.
   useEffect(() => {
     const canvas = bgRef.current
     const ctx = canvas?.getContext('2d')
-    if (!canvas || !ctx || !element) return
+    if (!canvas || !ctx || !video || !slot) return
     canvas.width = canvasW
     canvas.height = canvasH
-    const draw = () => {
-      const [w, h] = element instanceof HTMLVideoElement ? [element.videoWidth, element.videoHeight] : [element.naturalWidth, element.naturalHeight]
-      drawFramedSource(ctx, element, w, h, crop)
-    }
+    const draw = () => drawFramedSource(ctx, video, video.videoWidth, video.videoHeight, crop)
     draw()
-    if (!video) return
     let raf = 0
     const loop = () => {
       if (!video.paused) draw()
@@ -116,19 +120,26 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
     }
     loop()
     return () => cancelAnimationFrame(raf)
-  }, [element, video, canvasW, canvasH, crop])
+  }, [video, canvasW, canvasH, crop, slot])
 
-  // A changed style renders the map at reduced resolution; once it settles, at full.
+  // While the style is dragged or slid, or the stage resizes (a sheet opening), the map
+  // renders at reduced resolution; once it settles, at full. The first render is settled.
+  const mounted = useRef(false)
   useLayoutEffect(() => {
+    if (!mounted.current) {
+      // The first measured render is already settled.
+      mounted.current = canvasW > 1
+      return
+    }
     lastChange.current = performance.now()
     const timer = window.setTimeout(() => setIdleTick((v) => v + 1), MAP_IDLE_MS)
     return () => window.clearTimeout(timer)
-  }, [effective, info])
+  }, [effective, canvasW, canvasH])
 
   useLayoutEffect(() => {
     const canvas = overlayRef.current
     const ctx = canvas?.getContext('2d')
-    if (!canvas || !ctx) return
+    if (!canvas || !ctx || !slot) return
     canvas.width = canvasW
     canvas.height = canvasH
     const longest = Math.max(canvasW, canvasH)
@@ -138,7 +149,7 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
     layoutRef.current = layout
     const box = active ? layout[active] : null
     if (box) drawSelection(ctx, box, dpr)
-  }, [canvasW, canvasH, info, effective, datasets, active, dpr, renderKey, idleTick])
+  }, [canvasW, canvasH, info, effective, datasets, active, dpr, renderKey, idleTick, slot])
 
   const toCanvas = (e: { clientX: number; clientY: number }): Coord2 => {
     const rect = overlayRef.current?.getBoundingClientRect()
@@ -285,7 +296,11 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
         className="checkerboard relative overflow-hidden rounded-[2rem] bg-muted shadow-2xl ring-1 shadow-primary/10 ring-border/70 select-none"
         style={{ width: stageW, height: stageH }}
       >
-        <canvas ref={bgRef} className="absolute inset-0 size-full" aria-hidden />
+        {element instanceof HTMLImageElement ? (
+          <FramedImage image={element} crop={crop} width={stageW} height={stageH} />
+        ) : (
+          <canvas ref={bgRef} className="absolute inset-0 size-full" aria-hidden />
+        )}
         <canvas
           ref={overlayRef}
           className="absolute inset-0 size-full touch-none focus-visible:ring-2 focus-visible:ring-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none"
@@ -323,6 +338,30 @@ export function PreviewStage({ element, aspect, datasets, renderKey, className }
         {!element && (
           <div className="absolute inset-0 flex items-center justify-center bg-muted/60 text-sm text-muted-foreground">メディアを読み込み中…</div>
         )}
+      </div>
+    </div>
+  )
+}
+
+/** The cropped photo inside its optional frame, positioned with CSS instead of canvas draws. */
+function FramedImage({ image, crop, width, height }: { image: HTMLImageElement; crop: CropFrameSettings; width: number; height: number }) {
+  const rect = computeCropRect(image.naturalWidth, image.naturalHeight, crop)
+  const margin = Math.min(0.49, Math.max(0, crop.frameMarginRatio))
+  const inset = margin > 0.001 ? margin : 0
+  const innerW = width * (1 - inset)
+  const innerH = height * (1 - inset)
+  const scaleX = innerW / rect.width
+  const scaleY = innerH / rect.height
+  return (
+    <div className="absolute inset-0" style={{ background: inset ? crop.frameColor : undefined }} aria-hidden>
+      <div className="absolute overflow-hidden" style={{ left: (width - innerW) / 2, top: (height - innerH) / 2, width: innerW, height: innerH }}>
+        <img
+          src={image.src}
+          alt=""
+          draggable={false}
+          className="absolute max-w-none"
+          style={{ left: -rect.x * scaleX, top: -rect.y * scaleY, width: image.naturalWidth * scaleX, height: image.naturalHeight * scaleY }}
+        />
       </div>
     </div>
   )

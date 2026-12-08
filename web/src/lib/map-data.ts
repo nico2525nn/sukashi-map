@@ -105,13 +105,16 @@ export async function ensureMapDatasetsFor(points: Coord[]): Promise<MapDatasets
       : null,
     us ? loadRings('us_states') : null,
   ])
-  loaded = {
+  const next: MapDatasets = {
     world,
     japanCoast: japanLayers?.[0] ?? loaded.japanCoast,
     japanPrefectures: japanLayers?.[1] ?? loaded.japanPrefectures,
     japanWater: japanLayers?.[2] ?? loaded.japanWater,
     usStates: usStates ?? loaded.usStates,
   }
+  // Keep the same object when nothing new arrived so map caches stay valid.
+  const same = (Object.keys(next) as (keyof MapDatasets)[]).every((k) => next[k] === loaded[k])
+  if (!same) loaded = next
   return loaded
 }
 

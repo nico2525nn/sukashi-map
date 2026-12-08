@@ -4,39 +4,32 @@ import type { MediaAsset } from '@/types'
 
 export type MediaElement = HTMLImageElement | HTMLVideoElement
 
-/** Decoded <img> or playing, looping <video> for [media]; null while loading. */
+export const mediaSize = (el: MediaElement): [number, number] =>
+  el instanceof HTMLVideoElement ? [el.videoWidth, el.videoHeight] : [el.naturalWidth, el.naturalHeight]
+
+/** Drawable for [media]: the decoded image, or a playing, looping <video> (null while loading). */
 export function useMediaElement(media: MediaAsset): { element: MediaElement | null; error: string | null } {
-  const [element, setElement] = useState<MediaElement | null>(null)
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const url = media.type === 'video' ? media.url : null
 
   useEffect(() => {
-    setElement(null)
+    setVideo(null)
     setError(null)
-    if (media.type === 'image') {
-      const img = new Image()
-      img.src = media.url
-      let live = true
-      img.decode().then(
-        () => live && setElement(img),
-        () => live && setError('画像を読み込めませんでした'),
-      )
-      return () => {
-        live = false
-      }
-    }
-    const video = hiddenVideo(media.url)
-    video.loop = true
-    video.onerror = () => setError('動画を読み込めませんでした')
-    video.addEventListener(
+    if (!url) return
+    const el = hiddenVideo(url)
+    el.loop = true
+    el.onerror = () => setError('動画を読み込めませんでした')
+    el.addEventListener(
       'loadeddata',
       () => {
-        setElement(video)
-        void video.play().catch(() => undefined)
+        setVideo(el)
+        void el.play().catch(() => undefined)
       },
       { once: true },
     )
-    return () => disposeVideo(video)
-  }, [media])
+    return () => disposeVideo(el)
+  }, [url])
 
-  return { element, error }
+  return { element: media.type === 'image' ? media.image : video, error }
 }

@@ -8,27 +8,50 @@ export const isVideoFile = (file: File) => file.type.startsWith('video/') || (!f
 export const isImageFile = (file: File) => file.type.startsWith('image/') || (!file.type && IMAGE_EXT.test(file.name))
 export const isMediaFile = (file: File) => isVideoFile(file) || isImageFile(file) || VIDEO_EXT.test(file.name) || IMAGE_EXT.test(file.name)
 
-/** Loads dimensions; the object URL is revoked on failure and owned by the caller on success. */
+/**
+ * Loads [file]. Images are decoded exactly once; the element is shared by the
+ * preview, the crop sheet and export. The object URL is revoked on failure and
+ * owned by the caller on success.
+ */
 export async function mediaFromFile(file: File): Promise<MediaAsset> {
   const url = URL.createObjectURL(file)
-  const type = isVideoFile(file) ? 'video' : 'image'
+  const name = file.name || (isVideoFile(file) ? 'movie.mp4' : 'photo.jpg')
   try {
-    const [width, height] = type === 'video' ? await videoSize(url) : await imageSize(url)
+    if (isVideoFile(file)) {
+      const [width, height] = await videoSize(url)
+      return { type: 'video', url, name, width, height, file }
+    }
+    // Dimensions are known once the header loads; full decoding continues asynchronously
+    // (the preview <img> and later canvas draws share the browser's decoded copy).
+    const image = new Image()
+    image.decoding = 'async'
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve()
+      image.onerror = () => reject(new Error('画像を読み込めませんでした'))
+      image.src = url
+    })
+    const [width, height] = [image.naturalWidth, image.naturalHeight]
     if (width * height > MAX_PIXELS) throw new Error('画像が大きすぎます（40MP以下にしてください）')
-    return { url, name: file.name || (type === 'video' ? 'movie.mp4' : 'photo.jpg'), type, width, height, file }
+    return { type: 'image', url, name, width, height, file, image }
   } catch (err) {
     URL.revokeObjectURL(url)
     throw err
   }
 }
 
-async function imageSize(url: string): Promise<[number, number]> {
-  const img = new Image()
-  img.src = url
-  await img.decode().catch(() => {
-    throw new Error('画像を読み込めませんでした')
-  })
-  return [img.naturalWidth, img.naturalHeight]
+const thumbnails = new WeakMap<HTMLImageElement, HTMLCanvasElement>()
+
+/** A ≤1024 px copy of [image] for small previews; built once, on first use or in idle time. */
+export function thumbnail(image: HTMLImageElement): HTMLCanvasElement {
+  const cached = thumbnails.get(image)
+  if (cached) return cached
+  const shrink = Math.min(1, 1024 / Math.max(image.naturalWidth, image.naturalHeight))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * shrink))
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * shrink))
+  canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height)
+  thumbnails.set(image, canvas)
+  return canvas
 }
 
 function videoSize(url: string): Promise<[number, number]> {

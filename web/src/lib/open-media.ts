@@ -1,6 +1,7 @@
 import { reverseGeocode } from '@/lib/data'
 import { formatLatLon } from '@/lib/geo'
-import { isImageFile, mediaFromFile } from '@/lib/media'
+import { idle } from '@/lib/idle'
+import { isImageFile, mediaFromFile, thumbnail } from '@/lib/media'
 import { useAppStore } from '@/store/app-store'
 import { localDateTime, type Coord } from '@/types'
 
@@ -25,8 +26,7 @@ async function readExif(file: File): Promise<{ coord: Coord | null; takenAt: Dat
  */
 export async function openMedia(file: File, locate?: () => Promise<Coord | null>): Promise<void> {
   const token = ++latest
-  const asset = await mediaFromFile(file)
-  const exif = await readExif(file)
+  const [asset, exif] = await Promise.all([mediaFromFile(file), readExif(file)])
   if (token !== latest) {
     URL.revokeObjectURL(asset.url)
     return
@@ -37,6 +37,10 @@ export async function openMedia(file: File, locate?: () => Promise<Coord | null>
     photo: { ...info.photo, coord, name: coord ? formatLatLon(coord) : '' },
     ...localDateTime(exif.takenAt ?? new Date()),
   })
+  if (asset.type === 'image') {
+    const { image } = asset
+    image.decode().then(() => idle(() => thumbnail(image)), () => undefined)
+  }
   // Location lookup and geocoding continue in the background; the media is already shown.
   void (async () => {
     const located = coord ?? (await locate?.().catch(() => null)) ?? null

@@ -9,7 +9,8 @@ import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
 import { useAppStore } from '@/store/app-store'
 import { drawFramedSource, effectiveAspect } from '@/lib/export'
-import { useMediaElement } from '@/hooks/use-media-element'
+import { mediaSize, useMediaElement } from '@/hooks/use-media-element'
+import { thumbnail } from '@/lib/media'
 import { useUiStore } from '@/store/ui-store'
 import {
   ASPECT_LABELS,
@@ -201,11 +202,13 @@ function CropPreview({ media, draft }: { media: MediaAsset; draft: CropFrameSett
   useEffect(() => {
     const ctx = canvasRef.current?.getContext('2d')
     if (!ctx || !element) return
-    const [w, h] = element instanceof HTMLVideoElement ? [element.videoWidth, element.videoHeight] : [element.naturalWidth, element.naturalHeight]
+    // Slider drags redraw from a small thumbnail instead of the full-resolution photo.
+    const source = element instanceof HTMLVideoElement ? element : thumbnail(element)
+    const [w, h] = source instanceof HTMLVideoElement ? mediaSize(source) : [source.width, source.height]
     if (!w || !h) return
     ctx.canvas.width = 640
     ctx.canvas.height = Math.round(640 / effectiveAspect(draft, w, h))
-    drawFramedSource(ctx, element, w, h, draft)
+    drawFramedSource(ctx, source, w, h, draft)
   }, [element, draft])
 
   return (

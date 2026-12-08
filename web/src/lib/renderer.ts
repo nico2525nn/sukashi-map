@@ -1,4 +1,5 @@
 import { formatLatLon, greatCircle } from '@/lib/geo'
+import { idle } from '@/lib/idle'
 import {
   findEnclosingRing,
   isInJapan,
@@ -41,17 +42,16 @@ export interface OverlayInput {
   datasets: MapDatasets
 }
 
-/** Preview-only raster of the map so text edits and drags do not redraw coastlines. */
+/** Preview-only raster of the map box so text edits and drags do not redraw coastlines. */
 export interface MapLayer {
   canvas: HTMLCanvasElement
   key: string
-  info: TransportInfo | null
+  route: TransportInfo['route'] | null
   datasets: MapDatasets | null
-  rect: Rect | null
 }
 
 export function createMapLayer(): MapLayer {
-  return { canvas: document.createElement('canvas'), key: '', info: null, datasets: null, rect: null }
+  return { canvas: document.createElement('canvas'), key: '', route: null, datasets: null }
 }
 
 // ---------------------------------------------------------------------------
@@ -335,7 +335,6 @@ const around = ({ lon, lat }: Coord, lonSpan: number, latSpan: number): Bounds =
 /** Widens a degenerate span to [half] on each side of its middle. */
 const widen = (min: number, max: number, half: number): [number, number] =>
   max - min < 0.01 ? [(min + max) / 2 - half, (min + max) / 2 + half] : [min, max]
-const toCoords = (ring: Ring): Coord[] => ring.map(([lon, lat]) => ({ lon, lat }))
 
 type Region = 'japan' | 'us' | 'world'
 
@@ -431,9 +430,37 @@ function place(placement: Placement, frame: Frame, w: number, h: number): { x: n
   }
 }
 
+/** Per-ring longitudes and Mercator Y, computed once instead of on every frame. */
+const ringArrays = new WeakMap<Ring, { lon: Float64Array; merc: Float64Array }>()
+
+function projectedRing(ring: Ring): { lon: Float64Array; merc: Float64Array } {
+  const cached = ringArrays.get(ring)
+  if (cached) return cached
+  const arrays = { lon: Float64Array.from(ring, ([lon]) => lon), merc: Float64Array.from(ring, ([, lat]) => mercatorY(lat)) }
+  ringArrays.set(ring, arrays)
+  return arrays
+}
+
+/** Precomputes ring projections in idle time so the first map draw after opening a photo is fast. */
+export function prewarmMap(datasets: MapDatasets) {
+  const rings = Object.values(datasets).flat()
+  let index = 0
+  const work = (remaining: () => number) => {
+    while (index < rings.length && remaining() > 2) {
+      const ring = rings[index++]
+      if (ring) projectedRing(ring)
+    }
+    if (index < rings.length) idle(work)
+  }
+  idle(work)
+}
+
+/** Map box on the canvas; drawing functions work in box-local coordinates (0,0 = top-left of the box). */
 interface Projection {
   rect: Rect
   spanX: number
+  x: (lon: number) => number
+  y: (merc: number) => number
   project: (p: Coord) => [number, number]
   /** Rings outside the view or smaller than a pixel are skipped. */
   visible: (ring: Ring) => boolean
@@ -463,10 +490,10 @@ function projection(input: OverlayInput, view: MapView, rasterScale: number): Pr
   const zoom = clamp(style.zoom, 0.5, 5, 1)
   const fit = Math.min(boxW / spanX, boxH / spanY) * zoom
   const panLon = (style.pan.x * spanX) / zoom
-  const project = (p: Coord): [number, number] => [
-    rect.x + boxW / 2 + ((normalizeLon(p.lon, centerLon) - centerLon) * RAD + panLon) * fit,
-    rect.y + boxH / 2 - (mercatorY(p.lat) - centerY + (style.pan.y * spanY) / zoom) * fit,
-  ]
+  const panY = (style.pan.y * spanY) / zoom
+  const x = (lon: number) => boxW / 2 + ((normalizeLon(lon, centerLon) - centerLon) * RAD + panLon) * fit
+  const y = (merc: number) => boxH / 2 - (merc - centerY + panY) * fit
+  const project = (p: Coord): [number, number] => [x(p.lon), y(mercatorY(p.lat))]
   const viewLon = centerLon - panLon / RAD
   const cull = (spanX / zoom / RAD) * 1.25 + 6
   const minPixels = 1.2 / Math.max(0.25, rasterScale)
@@ -477,7 +504,7 @@ function projection(input: OverlayInput, view: MapView, rasterScale: number): Pr
     const [x2, y2] = project({ lon: b.maxLon, lat: b.maxLat })
     return Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1)) >= minPixels
   }
-  return { rect, spanX: spanX / zoom, project, visible }
+  return { rect, spanX: spanX / zoom, x, y, project, visible }
 }
 
 /** Adds a polyline, breaking at antimeridian jumps and skipping steps shorter than [minStep]. */
@@ -490,6 +517,23 @@ function trace(path: Path2D, coords: Coord[], { project, rect }: Projection, min
     if (jump) path.moveTo(x, y)
     else path.lineTo(x, y)
     last = [x, y]
+  }
+}
+
+/** Ring variant of [trace] over the cached arrays; no per-point allocation. */
+function traceRing(path: Path2D, ring: Ring, proj: Projection, minStep: number) {
+  const { lon, merc } = projectedRing(ring)
+  const jump = proj.rect.width * 0.5
+  let lastX = Number.NaN
+  let lastY = 0
+  for (let i = 0; i < lon.length; i++) {
+    const x = proj.x(lon[i] ?? 0)
+    const y = proj.y(merc[i] ?? 0)
+    if (Number.isNaN(lastX) || Math.abs(x - lastX) > jump) path.moveTo(x, y)
+    else if (Math.hypot(x - lastX, y - lastY) < minStep) continue
+    else path.lineTo(x, y)
+    lastX = x
+    lastY = y
   }
 }
 
@@ -509,7 +553,7 @@ function drawOutlines(ctx: CanvasRenderingContext2D, input: OverlayInput, view: 
   const w = proj.rect.width
   const rings = (list: Ring[], color: string, lineWidth: number, halo: boolean) => {
     const path = new Path2D()
-    for (const ring of list) if (proj.visible(ring)) trace(path, toCoords(ring), proj, 0.6 / Math.max(0.25, rasterScale))
+    for (const ring of list) if (proj.visible(ring)) traceRing(path, ring, proj, 0.6 / Math.max(0.25, rasterScale))
     strokePath(ctx, path, color, lineWidth, halo)
   }
   switch (view.region) {
@@ -571,14 +615,12 @@ function drawMarkers(ctx: CanvasRenderingContext2D, input: OverlayInput, view: M
   }
 }
 
-function renderMap(ctx: CanvasRenderingContext2D, input: OverlayInput, rasterScale: number): Rect | null {
-  const view = mapView(input.info, input.datasets)
-  if (!view) return null
-  const proj = projection(input, view, rasterScale)
-  const { rect } = proj
+/** Draws the map box contents in box-local coordinates. */
+function paintMap(ctx: CanvasRenderingContext2D, input: OverlayInput, view: MapView, proj: Projection, rasterScale: number) {
+  const { width, height } = proj.rect
   ctx.save()
   ctx.beginPath()
-  ctx.roundRect(rect.x, rect.y, rect.width, rect.height, Math.min(18, rect.width * 0.06))
+  ctx.roundRect(0, 0, width, height, Math.min(18, width * 0.06))
   ctx.clip()
   ctx.lineJoin = 'round'
   ctx.lineCap = 'round'
@@ -586,29 +628,49 @@ function renderMap(ctx: CanvasRenderingContext2D, input: OverlayInput, rasterSca
   drawRoute(ctx, input.info, view, proj, input.style.routeColor)
   drawMarkers(ctx, input, view, proj)
   ctx.restore()
-  return rect
 }
 
+/**
+ * Everything that changes the map pixels except the route (compared by identity)
+ * and the box position (applied when blitting). Text, labels and dates are absent,
+ * so editing them never re-rasterizes the map.
+ */
 function mapLayerKey(input: OverlayInput, rasterScale: number): string {
-  const { width, height, style } = input
-  return JSON.stringify([width, height, rasterScale, style.routeColor, style.borderColor, style.showOriginPlaneBadge, style.map, style.zoom, style.pan])
+  const { width, height, style, info } = input
+  const ends = endpoints(info)
+  return JSON.stringify([
+    width, height, rasterScale, style.routeColor, style.borderColor, style.showOriginPlaneBadge, style.map.scale, style.zoom, style.pan,
+    info.mode, ends?.from.coord, ends?.to.coord, info.photo.coord,
+  ])
 }
 
-/** Draws the map through [layer], rebuilding it only when its inputs changed. */
-function drawMap(ctx: CanvasRenderingContext2D, input: OverlayInput, layer: MapLayer | undefined, rasterScale: number) {
-  if (!layer) return renderMap(ctx, input, 1)
-  const key = mapLayerKey(input, rasterScale)
-  if (layer.key !== key || layer.info !== input.info || layer.datasets !== input.datasets) {
-    const { canvas } = layer
-    canvas.width = Math.max(1, Math.round(input.width * rasterScale))
-    canvas.height = Math.max(1, Math.round(input.height * rasterScale))
-    const layerCtx = canvas.getContext('2d')
-    if (!layerCtx) return renderMap(ctx, input, 1)
-    layerCtx.setTransform(rasterScale, 0, 0, rasterScale, 0, 0)
-    Object.assign(layer, { key, info: input.info, datasets: input.datasets, rect: renderMap(layerCtx, input, rasterScale) })
+/**
+ * Draws the map, through [layer] when given: the layer holds only the box, so
+ * moving the map or editing text never re-rasterizes coastlines.
+ */
+function drawMap(ctx: CanvasRenderingContext2D, input: OverlayInput, layer: MapLayer | undefined, rasterScale: number): Rect | null {
+  const view = mapView(input.info, input.datasets)
+  if (!view) return null
+  const proj = projection(input, view, rasterScale)
+  const { rect } = proj
+  const layerCtx = layer?.canvas.getContext('2d')
+  if (!layer || !layerCtx) {
+    ctx.save()
+    ctx.translate(rect.x, rect.y)
+    paintMap(ctx, input, view, proj, 1)
+    ctx.restore()
+    return rect
   }
-  ctx.drawImage(layer.canvas, 0, 0, input.width, input.height)
-  return layer.rect
+  const key = mapLayerKey(input, rasterScale)
+  if (layer.key !== key || layer.route !== input.info.route || layer.datasets !== input.datasets) {
+    layer.canvas.width = Math.max(1, Math.ceil(rect.width * rasterScale))
+    layer.canvas.height = Math.max(1, Math.ceil(rect.height * rasterScale))
+    layerCtx.setTransform(rasterScale, 0, 0, rasterScale, 0, 0)
+    paintMap(layerCtx, input, view, proj, rasterScale)
+    Object.assign(layer, { key, route: input.info.route, datasets: input.datasets })
+  }
+  ctx.drawImage(layer.canvas, rect.x, rect.y, rect.width, rect.height)
+  return rect
 }
 
 /** Draws text and map; returns their boxes for hit testing. */
