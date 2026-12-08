@@ -2,7 +2,6 @@ package jp.nico2525.sukashimap.ui.camera
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,7 +50,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -63,6 +61,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -70,329 +69,136 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import jp.nico2525.sukashimap.render.OverlayCanvasRenderer
+import jp.nico2525.sukashimap.render.OverlayRenderer
 import jp.nico2525.sukashimap.ui.SukashiViewModel
-import jp.nico2525.sukashimap.ui.editor.StyleSettingsSheet
-import jp.nico2525.sukashimap.ui.editor.TransportInfoSheet
+import jp.nico2525.sukashimap.ui.editor.OverlaySheets
+import jp.nico2525.sukashimap.ui.editor.Sheet
 import kotlinx.coroutines.delay
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
-fun CameraOverlayScreen(
-    viewModel: SukashiViewModel,
-    onCapturedToEditor: () -> Unit,
-    onBack: () -> Unit
-) {
+fun CameraOverlayScreen(vm: SukashiViewModel, onCaptured: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val state by viewModel.editorState.collectAsState()
-    val prefs by viewModel.prefsState.collectAsState()
-
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-
-    val permLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { res ->
-        hasCameraPermission = res[Manifest.permission.CAMERA] == true
-    }
-
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
-            permLauncher.launch(
-                arrayOf(
-                    Manifest.permission.CAMERA,
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
-            )
-        }
-    }
-
-    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
-    var flashEnabled by remember { mutableStateOf(false) }
-    var focusRingPoint by remember { mutableStateOf<Offset?>(null) }
-    var showInfoSheet by remember { mutableStateOf(false) }
-    var showStyleSheet by remember { mutableStateOf(false) }
-    var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var captureInFlight by remember { mutableStateOf(false) }
-    val disposed = remember { AtomicBoolean(false) }
-    val latestCamera by rememberUpdatedState(boundCamera)
-
-    val imageCapture = remember {
-        ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .build()
-    }
-    val previewView = remember {
+    val lifecycle = LocalLifecycleOwner.current
+    val state by vm.state.collectAsState()
+    val prefs by vm.prefsState.collectAsState()
+    var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted = it[Manifest.permission.CAMERA] == true }
+    var backLens by remember { mutableStateOf(true) }
+    var flash by remember { mutableStateOf(false) }
+    var focus by remember { mutableStateOf<Offset?>(null) }
+    var sheet by remember { mutableStateOf<Sheet?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var capturing by remember { mutableStateOf(false) }
+    val latestCamera by rememberUpdatedState(camera)
+    val capture = remember { ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build() }
+    val preview = remember {
         PreviewView(context).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            disposed.set(true)
-            val providerFuture = ProcessCameraProvider.getInstance(context)
-            providerFuture.addListener({
-                runCatching { providerFuture.get().unbindAll() }
+    LaunchedEffect(Unit) {
+        if (!granted) permissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+    // Binding goes through ProcessCameraProvider; unbinding on dispose stops a late bind from leaking the camera.
+    DisposableEffect(granted, backLens, flash) {
+        var active = true
+        capture.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
+        val future = ProcessCameraProvider.getInstance(context)
+        if (granted) {
+            future.addListener({
+                if (!active) return@addListener
+                runCatching {
+                    val provider = future.get()
+                    provider.unbindAll()
+                    val selector = if (backLens) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+                    camera = provider.bindToLifecycle(lifecycle, selector, Preview.Builder().build().also { it.surfaceProvider = preview.surfaceProvider }, capture)
+                }.onFailure { vm.message("カメラ起動エラー: ${it.localizedMessage.orEmpty()}") }
             }, ContextCompat.getMainExecutor(context))
         }
+        onDispose {
+            active = false
+            future.addListener({ runCatching { future.get().unbindAll() } }, ContextCompat.getMainExecutor(context))
+        }
     }
-
-    LaunchedEffect(hasCameraPermission, lensFacing, flashEnabled) {
-        if (!hasCameraPermission) return@LaunchedEffect
-        imageCapture.flashMode = if (flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
-        val providerFuture = ProcessCameraProvider.getInstance(context)
-        providerFuture.addListener({
-            if (disposed.get()) return@addListener
-            runCatching {
-                val cameraProvider = providerFuture.get()
-                if (disposed.get()) {
-                    cameraProvider.unbindAll()
-                    return@runCatching
-                }
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-                val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-                cameraProvider.unbindAll()
-                boundCamera = cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
-            }.onFailure { err ->
-                viewModel.emitMessage("カメラ起動エラー: ${err.localizedMessage ?: ""}")
-            }
-        }, ContextCompat.getMainExecutor(context))
-    }
-
-    LaunchedEffect(focusRingPoint) {
-        if (focusRingPoint != null) {
+    LaunchedEffect(focus) {
+        if (focus != null) {
             delay(900)
-            focusRingPoint = null
+            focus = null
         }
     }
-
-    val capturePhoto = {
-        if (hasCameraPermission && !captureInFlight && !disposed.get()) {
-            captureInFlight = true
-            val outDir = File(context.cacheDir, "captures").apply { mkdirs() }
-            val photoFile = File(outDir, "camera_${System.currentTimeMillis()}.jpg")
-            val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
-            imageCapture.takePicture(
-                outputOptions,
-                ContextCompat.getMainExecutor(context),
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                        captureInFlight = false
-                        if (disposed.get()) {
-                            photoFile.delete()
-                            return
-                        }
-                        runCatching {
-                            FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                photoFile
-                            )
-                        }.onSuccess { uri ->
-                            viewModel.openMediaUri(uri, fromCamera = true, onReady = onCapturedToEditor)
-                        }.onFailure { err ->
-                            viewModel.emitMessage("撮影保存エラー: ${err.localizedMessage ?: ""}")
-                        }
-                    }
-
-                    override fun onError(exception: ImageCaptureException) {
-                        captureInFlight = false
-                        if (!disposed.get()) {
-                            viewModel.emitMessage("撮影エラー: ${exception.localizedMessage}")
-                        }
-                    }
+    val takePhoto = {
+        if (granted && !capturing) {
+            capturing = true
+            val file = File(File(context.cacheDir, "captures").apply { mkdirs() }, "camera_${System.currentTimeMillis()}.jpg")
+            capture.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    capturing = false
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    vm.openMedia(uri, fromCamera = true, onReady = onCaptured)
                 }
-            )
+
+                override fun onError(exception: ImageCaptureException) {
+                    capturing = false
+                    vm.message("撮影エラー: ${exception.localizedMessage}")
+                }
+            })
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        if (hasCameraPermission) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (granted) {
             AndroidView(
-                factory = { previewView },
-                modifier = Modifier
-                    .fillMaxSize()
+                factory = { preview },
+                modifier = Modifier.fillMaxSize()
                     .pointerInput(Unit) {
-                        detectTransformGestures { _, _, zoomChange, _ ->
+                        detectTransformGestures { _, _, zoom, _ ->
                             val cam = latestCamera ?: return@detectTransformGestures
-                            val zoomState = cam.cameraInfo.zoomState.value ?: return@detectTransformGestures
-                            val targetRatio = (zoomState.zoomRatio * zoomChange)
-                                .coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
-                            cam.cameraControl.setZoomRatio(targetRatio)
+                            val z = cam.cameraInfo.zoomState.value ?: return@detectTransformGestures
+                            cam.cameraControl.setZoomRatio((z.zoomRatio * zoom).coerceIn(z.minZoomRatio, z.maxZoomRatio))
                         }
                     }
                     .pointerInput(Unit) {
                         detectTapGestures { offset ->
-                            focusRingPoint = offset
-                            val cam = latestCamera ?: return@detectTapGestures
-                            runCatching {
-                                val factory = previewView.meteringPointFactory
-                                val action = FocusMeteringAction.Builder(factory.createPoint(offset.x, offset.y)).build()
-                                cam.cameraControl.startFocusAndMetering(action)
-                            }
-                        }
-                    }
-            )
-
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawIntoCanvas { composeCanvas ->
-                    OverlayCanvasRenderer.render(
-                        context = context,
-                        canvas = composeCanvas.nativeCanvas,
-                        canvasWidth = size.width,
-                        canvasHeight = size.height,
-                        info = state.transportInfo,
-                        style = state.overlayStyle,
-                        mapSlice = state.mapSlice
-                    )
-                }
-                focusRingPoint?.let { pt ->
-                    drawCircle(
-                        color = Color.White,
-                        radius = 30.dp.toPx(),
-                        center = pt,
-                        style = Stroke(width = 2.dp.toPx())
-                    )
-                }
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
-                Text(
-                    "カメラの権限が必要です",
-                    style = MaterialTheme.typography.titleMediumEmphasized,
-                    color = Color.White
-                )
-                Button(
-                    onClick = { permLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
-                    shapes = ButtonDefaults.shapes()
-                ) {
-                    Text("権限を許可")
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            FilledTonalIconButton(
-                onClick = onBack,
-                shapes = IconButtonDefaults.shapes()
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "戻る")
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalIconButton(
-                    onClick = { flashEnabled = !flashEnabled },
-                    shapes = IconButtonDefaults.shapes()
-                ) {
-                    Icon(
-                        if (flashEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
-                        contentDescription = "フラッシュ切替"
-                    )
-                }
-                FilledTonalIconButton(
-                    onClick = {
-                        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                            CameraSelector.LENS_FACING_FRONT
-                        } else {
-                            CameraSelector.LENS_FACING_BACK
+                            focus = offset
+                            latestCamera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(preview.meteringPointFactory.createPoint(offset.x, offset.y)).build())
                         }
                     },
-                    shapes = IconButtonDefaults.shapes()
-                ) {
-                    Icon(Icons.Rounded.Cameraswitch, contentDescription = "カメラ切替")
-                }
+            )
+            Canvas(Modifier.fillMaxSize()) {
+                drawIntoCanvas { OverlayRenderer.render(context, it.nativeCanvas, size.width, size.height, state.info, state.style, state.slice) }
+                focus?.let { drawCircle(Color.White, 30.dp.toPx(), it, style = Stroke(2.dp.toPx())) }
+            }
+        } else {
+            Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Icon(Icons.Rounded.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(48.dp))
+                Text("カメラの権限が必要です", style = MaterialTheme.typography.titleMediumEmphasized, color = Color.White)
+                Button(onClick = { permissions.launch(arrayOf(Manifest.permission.CAMERA)) }, shapes = ButtonDefaults.shapes()) { Text("権限を許可") }
             }
         }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp)
-        ) {
+        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            TonalButton(Icons.AutoMirrored.Rounded.ArrowBack, "戻る", onBack)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TonalButton(if (flash) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff, "フラッシュ切替") { flash = !flash }
+                TonalButton(Icons.Rounded.Cameraswitch, "カメラ切替") { backLens = !backLens }
+            }
+        }
+        Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 24.dp)) {
             HorizontalFloatingToolbar(
                 expanded = true,
                 colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
-                floatingActionButton = {
-                    FloatingToolbarDefaults.VibrantFloatingActionButton(
-                        onClick = capturePhoto
-                    ) {
-                        Icon(Icons.Rounded.PhotoCamera, contentDescription = "撮影")
-                    }
-                }
+                floatingActionButton = { FloatingToolbarDefaults.VibrantFloatingActionButton(onClick = takePhoto) { Icon(Icons.Rounded.PhotoCamera, "撮影") } },
             ) {
-                IconButton(
-                    onClick = { showInfoSheet = true },
-                    shapes = IconButtonDefaults.shapes()
-                ) {
-                    Icon(Icons.Rounded.Route, contentDescription = "ルート情報")
-                }
-                IconButton(
-                    onClick = { showStyleSheet = true },
-                    shapes = IconButtonDefaults.shapes()
-                ) {
-                    Icon(Icons.Rounded.Palette, contentDescription = "スタイル")
-                }
+                IconButton(onClick = { sheet = Sheet.INFO }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.Route, "ルート情報") }
+                IconButton(onClick = { sheet = Sheet.STYLE }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.Palette, "スタイル") }
             }
         }
     }
-
-    if (showInfoSheet) {
-        TransportInfoSheet(
-            viewModel = viewModel,
-            initialInfo = state.transportInfo,
-            currentStyle = state.overlayStyle,
-            recentHistory = prefs.recentHistory,
-            onDismiss = { showInfoSheet = false },
-            onApply = { newInfo, newStyle ->
-                viewModel.updateOverlayStyle({ newStyle })
-                viewModel.applyTransportInfo(newInfo, saveToHistory = true)
-                showInfoSheet = false
-            }
-        )
-    }
-
-    if (showStyleSheet) {
-        StyleSettingsSheet(
-            style = state.overlayStyle,
-            mode = state.transportInfo.mode,
-            presets = prefs.stylePresets,
-            eyepickerBitmap = null,
-            onStyleChange = { viewModel.updateOverlayStyle({ _ -> it }) },
-            onResetLayout = { viewModel.snapLayoutReset() },
-            onSavePreset = { viewModel.saveStylePreset(it) },
-            onDeletePreset = { viewModel.deleteStylePreset(it) },
-            onDismiss = { showStyleSheet = false }
-        )
-    }
+    OverlaySheets(vm, state, prefs, sheet, onClose = { sheet = null })
 }
+
+@Composable
+private fun TonalButton(icon: ImageVector, description: String, onClick: () -> Unit) =
+    FilledTonalIconButton(onClick = onClick, shapes = IconButtonDefaults.shapes()) { Icon(icon, description) }

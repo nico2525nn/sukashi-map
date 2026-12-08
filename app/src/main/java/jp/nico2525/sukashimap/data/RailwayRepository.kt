@@ -98,7 +98,7 @@ class RailwayRepository(private val context: Context) {
             args += "%$q%"
         } else if (line.isNotBlank()) {
             where += "line_name IN (${corridor.joinToString(",") { "?" }})"
-            args += corridor
+            args.addAll(corridor)
         }
         if (company.isNotBlank()) {
             where += "company_name = ?"

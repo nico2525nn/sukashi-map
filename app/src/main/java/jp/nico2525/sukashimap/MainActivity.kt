@@ -17,37 +17,22 @@ import jp.nico2525.sukashimap.ui.SukashiViewModel
 import jp.nico2525.sukashimap.ui.theme.SukashiTheme
 
 class MainActivity : ComponentActivity() {
-    private val viewModel: SukashiViewModel by viewModels()
-    private var incomingSharedUri by mutableStateOf<Uri?>(null)
+    private val vm: SukashiViewModel by viewModels()
+    private var sharedUri by mutableStateOf<Uri?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) {
-            extractIncomingShare(intent)
-        } else {
-            incomingSharedUri = savedInstanceState
-                .getString(KEY_INCOMING_SHARED_URI)
-                ?.let(Uri::parse)
-        }
-
+        sharedUri = savedInstanceState?.getString(KEY_SHARED)?.let(Uri::parse) ?: intent.sharedStream()
         setContent {
-            val prefs by viewModel.prefsState.collectAsState()
-            SukashiTheme(
-                themeMode = prefs.themeMode,
-                dynamicColor = prefs.dynamicColor
-            ) {
-                SukashiMapApp(
-                    viewModel = viewModel,
-                    incomingSharedUri = incomingSharedUri,
-                    onConsumedSharedUri = {
-                        incomingSharedUri = null
-                        intent?.removeExtra(Intent.EXTRA_STREAM)
-                        if (intent?.action == Intent.ACTION_SEND) {
-                            intent?.action = Intent.ACTION_MAIN
-                        }
-                    }
-                )
+            val prefs by vm.prefsState.collectAsState()
+            SukashiTheme(prefs.settings.themeMode, prefs.settings.dynamicColor) {
+                SukashiMapApp(vm, sharedUri) {
+                    sharedUri = null
+                    // A recreated activity must not re-open the same share.
+                    intent.removeExtra(Intent.EXTRA_STREAM)
+                    if (intent.action == Intent.ACTION_SEND) intent.action = Intent.ACTION_MAIN
+                }
             }
         }
     }
@@ -55,29 +40,21 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractIncomingShare(intent)
+        intent.sharedStream()?.let { sharedUri = it }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        incomingSharedUri?.let { outState.putString(KEY_INCOMING_SHARED_URI, it.toString()) }
+        sharedUri?.let { outState.putString(KEY_SHARED, it.toString()) }
     }
 
-    private fun extractIncomingShare(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND) {
-            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
-            }
-            if (uri != null) {
-                incomingSharedUri = uri
-            }
-        }
+    private fun Intent?.sharedStream(): Uri? = when {
+        this?.action != Intent.ACTION_SEND -> null
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else -> @Suppress("DEPRECATION") getParcelableExtra(Intent.EXTRA_STREAM)
     }
 
     private companion object {
-        const val KEY_INCOMING_SHARED_URI = "incoming_shared_uri"
+        const val KEY_SHARED = "incoming_shared_uri"
     }
 }

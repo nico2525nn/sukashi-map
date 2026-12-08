@@ -45,6 +45,8 @@ class Frame(val width: Float, val height: Float) {
         } else if (p.corner.isBottom) (height - margin - h).coerceAtLeast(minBound) else margin
         return RectF(left, top, left + w, top + h)
     }
+
+    fun placeMap(p: Placement, w: Float, h: Float) = place(p, w, h, mapMargin, mapMargin * 0.4f)
 }
 
 data class OverlayLayout(val text: RectF, val map: RectF?) {
@@ -54,74 +56,70 @@ data class OverlayLayout(val text: RectF, val map: RectF?) {
     }
 }
 
-/** Everything the map raster depends on except its on-canvas placement, zoom and pan. */
-private data class MapContent(val w: Float, val h: Float, val info: TransportInfo, val slice: MapSlice, val route: Int, val border: Int)
-
-private data class MapViewKey(val placement: Placement, val zoom: Float, val pan: NormOffset)
-
-private val OverlayStyle.mapViewKey get() = MapViewKey(map, zoom, pan)
+/** Raster key: map inputs, datasets, colours and the box's own size/zoom/pan — never its position. */
+private data class MapKey(
+    val input: MapInputs,
+    val slice: MapSlice,
+    val route: Int,
+    val border: Int,
+    val unit: Float,
+    val w: Float,
+    val h: Float,
+    val zoom: Float,
+    val pan: NormOffset,
+) {
+    fun sameContent(other: MapKey) = copy(w = other.w, h = other.h, zoom = other.zoom, pan = other.pan) == other
+}
 
 /**
- * Preview-only raster of the map layer. While a drag is in flight ([settleToken] unchanged) the cached raster
- * is transformed instead of re-projecting thousands of coastline vertices; a new token re-renders exactly.
+ * Preview-only raster of the map box in box-local coordinates. Moving the box only blits it elsewhere; while a
+ * resize or pinch is in flight (gesture active, or [settleToken] unchanged) the raster is transformed instead of
+ * re-projecting thousands of coastline vertices, and a new token re-rasterizes exactly.
  */
 class MapCache {
     private var bitmap: Bitmap? = null
-    private var bounds: RectF? = null
-    private var content: MapContent? = null
-    private var built: OverlayStyle? = null
+    private var key: MapKey? = null
     private var token = -1
 
-    internal fun draw(canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle, slice: MapSlice, settleToken: Int): RectF? {
-        val key = MapContent(frame.width, frame.height, info, slice, style.routeColor, style.borderColor)
-        val old = built
-        val oldBounds = bounds
+    internal fun draw(canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle, slice: MapSlice, settleToken: Int, interactive: Boolean): RectF? {
+        val input = info.mapInputs
+        val box = mapBox(frame, input, style, slice) ?: return null
+        val rect = frame.placeMap(style.map, box.width, box.height)
+        val next = MapKey(input, slice, style.routeColor, style.borderColor, frame.unit, box.width, box.height, style.zoom, style.pan)
+        val old = key
         val raster = bitmap
-        return when {
-            raster == null || content != key || old == null -> rebuild(canvas, frame, info, style, slice, key, settleToken)
-            old.mapViewKey == style.mapViewKey -> oldBounds.also { canvas.drawBitmap(raster, 0f, 0f, null) }
-            token == settleToken && oldBounds != null -> transformed(canvas, frame, raster, oldBounds, old, style)
-            else -> rebuild(canvas, frame, info, style, slice, key, settleToken)
+        when {
+            raster != null && old == next -> canvas.drawBitmap(raster, rect.left, rect.top, null)
+            raster != null && old != null && old.sameContent(next) && (interactive || token == settleToken) ->
+                transformed(canvas, raster, old, next, rect)
+            else -> canvas.drawBitmap(rebuild(box, style, slice, next, settleToken), rect.left, rect.top, null)
         }
+        return rect
     }
 
-    private fun rebuild(canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle, slice: MapSlice, key: MapContent, settleToken: Int): RectF? {
-        val w = ceil(frame.width).toInt().coerceAtLeast(1)
-        val h = ceil(frame.height).toInt().coerceAtLeast(1)
-        if (w.toLong() * h > 16_000_000L) return drawMap(canvas, frame, info, style, slice)
+    private fun rebuild(box: MapBox, style: OverlayStyle, slice: MapSlice, next: MapKey, settleToken: Int): Bitmap {
+        val w = ceil(box.width).toInt().coerceAtLeast(1)
+        val h = ceil(box.height).toInt().coerceAtLeast(1)
         val raster = bitmap?.takeIf { it.width == w && it.height == h } ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         raster.eraseColor(Color.TRANSPARENT)
-        val drawn = drawMap(Canvas(raster), frame, info, style, slice)
+        box.draw(Canvas(raster), style, slice)
         bitmap = raster
-        bounds = drawn
-        content = key
-        built = style
+        key = next
         token = settleToken
-        canvas.drawBitmap(raster, 0f, 0f, null)
-        return drawn
+        return raster
     }
 
-    private fun transformed(canvas: Canvas, frame: Frame, raster: Bitmap, old: RectF, oldStyle: OverlayStyle, style: OverlayStyle): RectF {
-        val ratio = if (oldStyle.map.scale > 0f) style.map.scale / oldStyle.map.scale else 1f
-        val minBound = frame.mapMargin * 0.4f
-        val w = (old.width() * ratio).coerceIn(1f, (frame.width - minBound * 2f).coerceAtLeast(1f))
-        val h = (old.height() * ratio).coerceIn(1f, (frame.height - minBound * 2f).coerceAtLeast(1f))
-        val target = frame.place(style.map, w, h, frame.mapMargin, minBound)
-        val zoom = if (oldStyle.zoom > 0f) style.zoom / oldStyle.zoom else 1f
+    private fun transformed(canvas: Canvas, raster: Bitmap, old: MapKey, next: MapKey, rect: RectF) {
+        val zoom = if (old.zoom > 0f) next.zoom / old.zoom else 1f
         canvas.save()
-        canvas.clipRect(target)
-        canvas.translate(target.left, target.top)
-        canvas.scale(target.width() / old.width(), target.height() / old.height())
-        canvas.translate(-old.left, -old.top)
-        canvas.translate(
-            old.centerX() + (style.pan.x - oldStyle.pan.x) * old.width(),
-            old.centerY() + (style.pan.y - oldStyle.pan.y) * old.height(),
-        )
+        canvas.clipRect(rect)
+        canvas.translate(rect.left, rect.top)
+        canvas.scale(rect.width() / old.w, rect.height() / old.h)
+        canvas.translate(old.w / 2 + (next.pan.x - old.pan.x) * old.w, old.h / 2 + (next.pan.y - old.pan.y) * old.h)
         canvas.scale(zoom, zoom)
-        canvas.translate(-old.centerX(), -old.centerY())
+        canvas.translate(-old.w / 2, -old.h / 2)
         canvas.drawBitmap(raster, 0f, 0f, null)
         canvas.restore()
-        return target
     }
 }
 
@@ -136,10 +134,11 @@ object OverlayRenderer {
         slice: MapSlice?,
         cache: MapCache? = null,
         settleToken: Int = 0,
+        interactive: Boolean = false,
     ): OverlayLayout {
         val frame = Frame(width, height)
         val map = if (style.showMap && slice != null) {
-            cache?.draw(canvas, frame, info, style, slice, settleToken) ?: drawMap(canvas, frame, info, style, slice)
+            if (cache != null) cache.draw(canvas, frame, info, style, slice, settleToken, interactive) else drawMap(canvas, frame, info, style, slice)
         } else {
             null
         }
@@ -173,27 +172,27 @@ private class Row(val spans: List<Span>, val height: Float) {
 }
 
 /** Paint factory for one render: role sizes, glyph-safe typefaces and the contrast shadow. */
-private class TextKit(context: Context, val style: OverlayStyle, unit: Float) {
-    private val custom = style.font.typeface(context)
+private class TextKit(context: Context, val overlay: OverlayStyle, unit: Float) {
+    private val custom = overlay.font.typeface(context)
     val bold: Typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     val regular: Typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-    val shadow = if (ColorUtils.calculateLuminance(style.textColor) < 0.25) Color.argb(120, 255, 255, 255) else Color.argb(180, 0, 0, 0)
-    val base = unit * style.text.scale.coerceIn(MIN_SCALE, MAX_SCALE)
+    val shadow = if (ColorUtils.calculateLuminance(overlay.textColor) < 0.25) Color.argb(120, 255, 255, 255) else Color.argb(180, 0, 0, 0)
+    val base = unit * overlay.text.scale.coerceIn(MIN_SCALE, MAX_SCALE)
 
-    fun u(role: TextRole) = base * style.size(role)
+    fun u(role: TextRole) = base * overlay.size(role)
 
     /** Text span sized `k × u`, in the overlay font unless it lacks a glyph (then the system CJK bold). */
     fun text(s: String, k: Float, u: Float, alpha: Int = 255, shadowMul: Float = 1f, face: Typeface = safe(s)) =
         Span.Text(s, Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface = face
             textSize = k * u
-            color = ColorUtils.setAlphaComponent(style.textColor, alpha)
+            color = ColorUtils.setAlphaComponent(overlay.textColor, alpha)
             setShadowLayer(8f * u * shadowMul, 0f, 1.2f * u, shadow)
         })
 
     /** Latin-only bundled fonts (e.g. Artemis Inter's 143 glyphs) must never render tofu. */
     fun safe(s: String): Typeface {
-        val font = style.font
+        val font = overlay.font
         if (s.isBlank()) return custom
         if (!font.coversCjk && s.any { it.code >= 0x3000 }) return bold
         val probe = Paint().apply { typeface = custom }
@@ -251,7 +250,7 @@ private fun drawSpan(canvas: Canvas, span: Span, x: Float, baseline: Float, kit:
                 lineTo(right, y)
                 lineTo(right - head, y + head * 0.78f)
             }
-            canvas.drawPath(path, strokePaint(stroke, kit.style.textColor).apply { setShadowLayer(6f * u, 0f, u, kit.shadow) })
+            canvas.drawPath(path, strokePaint(stroke, kit.overlay.textColor).apply { setShadowLayer(6f * u, 0f, u, kit.shadow) })
         }
         is Span.Pin -> pushpin(canvas, x + span.size * 0.45f, baseline + span.size / 13f, span.size)
     }
@@ -289,7 +288,7 @@ private fun flightRows(kit: TextKit, leg: Flight, t: Float, s: Float): List<Row>
     val face = kit.safe(dep + arr)
     val codes = when {
         dep.isNotEmpty() && arr.isNotEmpty() -> Row(
-            listOf(kit.text(dep, 52f, t, face = face), Span.Gap(15f * t), Span.Plane(42f * t, 42f * t, kit.style.textColor), Span.Gap(15f * t), kit.text(arr, 52f, t, face = face)),
+            listOf(kit.text(dep, 52f, t, face = face), Span.Gap(15f * t), Span.Plane(42f * t, 42f * t, kit.overlay.textColor), Span.Gap(15f * t), kit.text(arr, 52f, t, face = face)),
             62f * t,
         )
         dep.isNotEmpty() || arr.isNotEmpty() -> Row(listOf(kit.text(dep.ifEmpty { arr }, 52f, t)), 62f * t)
@@ -300,7 +299,7 @@ private fun flightRows(kit: TextKit, leg: Flight, t: Float, s: Float): List<Row>
         codes,
         leg.from.name.takeIf { it.isNotBlank() }?.let { Row(listOf(sub(it)), 30f * s) },
         leg.to.name.takeIf { it.isNotBlank() }?.let {
-            Row(listOf(Span.Plane(19f * s, 28f * s, ColorUtils.setAlphaComponent(kit.style.textColor, 230)), sub(it)), 32f * s)
+            Row(listOf(Span.Plane(19f * s, 28f * s, ColorUtils.setAlphaComponent(kit.overlay.textColor, 230)), sub(it)), 32f * s)
         },
     )
 }

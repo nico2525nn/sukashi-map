@@ -29,9 +29,9 @@ enum class OverlayFont(val displayName: String, val source: FontSource, val cove
     JP_SANS("Noto Sans JP（システム）", FontSource.System("sans-serif"), coversCjk = true),
     JP_SERIF("Noto Serif JP（システム）", FontSource.System("serif"), coversCjk = true);
 
-    fun typeface(context: Context): Typeface = when (source) {
-        is FontSource.System -> Typeface.create(source.family, Typeface.BOLD)
-        is FontSource.Bundled -> runCatching { ResourcesCompat.getFont(context, source.resId) }.getOrNull()
+    fun typeface(context: Context): Typeface = when (val s = source) {
+        is FontSource.System -> Typeface.create(s.family, Typeface.BOLD)
+        is FontSource.Bundled -> runCatching { ResourcesCompat.getFont(context, s.resId) }.getOrNull()
             ?: Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 

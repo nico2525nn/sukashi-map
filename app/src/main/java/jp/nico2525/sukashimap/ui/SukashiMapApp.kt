@@ -23,105 +23,58 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import jp.nico2525.sukashimap.model.ThemeMode
 import jp.nico2525.sukashimap.ui.camera.CameraOverlayScreen
 import jp.nico2525.sukashimap.ui.editor.EditorScreen
-import jp.nico2525.sukashimap.ui.theme.ThemeMode
 
-private enum class ScreenRoute {
-    EDITOR,
-    CAMERA
-}
+private enum class Screen { EDITOR, CAMERA }
 
 @Composable
-fun SukashiMapApp(
-    viewModel: SukashiViewModel,
-    incomingSharedUri: Uri? = null,
-    onConsumedSharedUri: () -> Unit = {}
-) {
-    var route by rememberSaveable { mutableStateOf(ScreenRoute.EDITOR) }
-    val snackbarHostState = remember { SnackbarHostState() }
-    val prefs by viewModel.prefsState.collectAsState()
+fun SukashiMapApp(vm: SukashiViewModel, sharedUri: Uri?, onSharedConsumed: () -> Unit) {
+    var screen by rememberSaveable { mutableStateOf(Screen.EDITOR) }
+    val snackbar = remember { SnackbarHostState() }
+    val prefs by vm.prefsState.collectAsState()
     val context = LocalContext.current
-    var pendingSharedUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var pending by rememberSaveable { mutableStateOf<String?>(null) }
 
-    fun openSharedUri(uri: Uri) {
-        viewModel.openMediaUri(uri) {
-            route = ScreenRoute.EDITOR
-        }
+    fun open(uri: Uri) {
+        vm.openMedia(uri) { screen = Screen.EDITOR }
+        onSharedConsumed()
     }
-
-    val sharedLocationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (!granted) {
-            viewModel.emitMessage("写真の位置情報が許可されていないため、撮影地は手動で設定できます")
-        }
-        val pending = pendingSharedUri
-        pendingSharedUri = null
-        if (pending != null) {
-            openSharedUri(Uri.parse(pending))
-            onConsumedSharedUri()
-        }
+    val mediaLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) vm.message("写真の位置情報が許可されていないため、撮影地は手動で設定できます")
+        pending?.let { open(Uri.parse(it)) }
+        pending = null
     }
-    val systemDark = isSystemInDarkTheme()
-    val isAppDark = when (prefs.themeMode) {
-        ThemeMode.SYSTEM -> systemDark
-        ThemeMode.DARK -> true
-        ThemeMode.LIGHT -> false
-    }
-
-    val view = LocalView.current
-    if (!view.isInEditMode) {
-        val useDarkSurfaceBars = isAppDark || route == ScreenRoute.CAMERA
-        SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val insetsController = WindowCompat.getInsetsController(window, view)
-            insetsController.isAppearanceLightStatusBars = !useDarkSurfaceBars
-            insetsController.isAppearanceLightNavigationBars = !useDarkSurfaceBars
-        }
-    }
-
-    LaunchedEffect(incomingSharedUri) {
-        val uri = incomingSharedUri ?: return@LaunchedEffect
-        val hasMediaLocationPermission = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_MEDIA_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasMediaLocationPermission) {
-            pendingSharedUri = null
-            openSharedUri(uri)
-            onConsumedSharedUri()
+    LaunchedEffect(sharedUri) {
+        val uri = sharedUri ?: return@LaunchedEffect
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            open(uri)
         } else {
-            pendingSharedUri = uri.toString()
-            sharedLocationPermissionLauncher.launch(Manifest.permission.ACCESS_MEDIA_LOCATION)
+            pending = uri.toString()
+            mediaLocation.launch(Manifest.permission.ACCESS_MEDIA_LOCATION)
         }
     }
+    LaunchedEffect(Unit) { vm.messages.collect { snackbar.showSnackbar(it) } }
 
-    LaunchedEffect(Unit) {
-        viewModel.snackbarEvents.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+    val dark = when (prefs.settings.themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    } || screen == Screen.CAMERA
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? Activity)?.window ?: return@SideEffect
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
         }
     }
-
-    BackHandler(enabled = route == ScreenRoute.CAMERA) {
-        route = ScreenRoute.EDITOR
-    }
-
-    AnimatedContent(
-        targetState = route,
-        label = "screenTransition"
-    ) { target ->
+    BackHandler(enabled = screen == Screen.CAMERA) { screen = Screen.EDITOR }
+    AnimatedContent(targetState = screen, label = "screen") { target ->
         when (target) {
-            ScreenRoute.EDITOR -> EditorScreen(
-                viewModel = viewModel,
-                snackbarHostState = snackbarHostState,
-                onOpenCamera = { route = ScreenRoute.CAMERA }
-            )
-            ScreenRoute.CAMERA -> CameraOverlayScreen(
-                viewModel = viewModel,
-                onCapturedToEditor = { route = ScreenRoute.EDITOR },
-                onBack = { route = ScreenRoute.EDITOR }
-            )
+            Screen.EDITOR -> EditorScreen(vm, snackbar, onOpenCamera = { screen = Screen.CAMERA })
+            Screen.CAMERA -> CameraOverlayScreen(vm, onCaptured = { screen = Screen.EDITOR }, onBack = { screen = Screen.EDITOR })
         }
     }
 }

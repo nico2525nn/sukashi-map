@@ -13,7 +13,6 @@ import androidx.core.graphics.ColorUtils
 import jp.nico2525.sukashimap.data.PackedRing
 import jp.nico2525.sukashimap.model.Coord
 import jp.nico2525.sukashimap.model.Flight
-import jp.nico2525.sukashimap.model.Journey
 import jp.nico2525.sukashimap.model.MAX_SCALE
 import jp.nico2525.sukashimap.model.MAX_ZOOM
 import jp.nico2525.sukashimap.model.MIN_SCALE
@@ -60,7 +59,7 @@ internal fun fillPaint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.c
 private val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
 
 /** Projection of geo coordinates into one map box on the canvas. */
-private class MapView(
+internal class MapView(
     val rect: RectF,
     val proj: MapProjection,
     val scale: Float,
@@ -87,10 +86,10 @@ private class MapView(
 }
 
 /** GPS counts as "mid-route" only when it lies inside the start..end corridor, so stale GPS never warps a flight. */
-private fun midRoute(journey: Journey?, photo: Coord?, proj: MapProjection): Coord? {
-    val start = journey?.from?.coord ?: return null
-    val end = journey.to.coord ?: return null
-    val cur = photo ?: return null
+private fun midRoute(input: MapInputs, proj: MapProjection): Coord? {
+    val start = input.from ?: return null
+    val end = input.to ?: return null
+    val cur = input.photo ?: return null
     val (sx, ex, cx) = Triple(proj.normalizeLon(start.lon), proj.normalizeLon(end.lon), proj.normalizeLon(cur.lon))
     val dStart = hypot(cx - sx, cur.lat - start.lat)
     val dEnd = hypot(cx - ex, cur.lat - end.lat)
@@ -98,37 +97,67 @@ private fun midRoute(journey: Journey?, photo: Coord?, proj: MapProjection): Coo
     return cur.takeIf { dStart > 0.12 && dEnd > 0.12 && dStart + dEnd <= max(chord * 1.45, 0.5) }
 }
 
-private val TransportInfo.groundTrack: List<List<Coord>>
-    get() = if (leg is Train || leg is Road) track.filter { it.size >= 2 } else emptyList()
+internal enum class RouteKind { FLIGHT, GROUND, SPOT }
 
-private fun focusPoints(info: TransportInfo): List<Coord> {
-    val ends = listOfNotNull(info.journey?.from?.coord, info.journey?.to?.coord)
-    val baseProj = MapProjection.select(ends.ifEmpty { listOfNotNull(info.photo.coord) })
+/** Everything the map raster depends on from the info, so editing names or dates never re-rasterizes it. */
+internal data class MapInputs(val kind: RouteKind, val from: Coord?, val to: Coord?, val track: List<List<Coord>>, val photo: Coord?)
+
+internal val TransportInfo.mapInputs: MapInputs
+    get() {
+        val kind = when (leg) {
+            is Flight -> RouteKind.FLIGHT
+            is Train, is Road -> RouteKind.GROUND
+            is Spot -> RouteKind.SPOT
+        }
+        val ground = if (kind == RouteKind.GROUND) track.filter { it.size >= 2 } else emptyList()
+        return MapInputs(kind, journey?.from?.coord, journey?.to?.coord, ground, photo.coord)
+    }
+
+private fun focusPoints(input: MapInputs): List<Coord> {
+    val ends = listOfNotNull(input.from, input.to)
+    val baseProj = MapProjection.select(ends.ifEmpty { listOfNotNull(input.photo) })
     return buildList {
-        info.groundTrack.forEach { addAll(it) }
+        input.track.forEach { addAll(it) }
         addAll(ends)
-        if (info.leg is Flight) midRoute(info.journey, info.photo.coord, baseProj)?.let(::add)
-        if (isEmpty()) info.photo.coord?.let(::add)
+        if (input.kind == RouteKind.FLIGHT) midRoute(input, baseProj)?.let(::add)
+        if (isEmpty()) input.photo?.let(::add)
     }
 }
 
-/** Draws the map box; returns its bounds, or null when there is nothing to frame. */
-internal fun drawMap(canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle, slice: MapSlice): RectF? {
-    val focus = focusPoints(info)
-    if (focus.isEmpty()) return null
-    val proj = MapProjection.select(focus)
-    val view = mapView(frame, focus, proj, info, style, slice)
-    drawOutlines(canvas, view, slice, style)
-    canvas.save()
-    canvas.clipRect(view.rect)
-    val mid = midRoute(info.journey, info.photo.coord, proj)
-    drawRoute(canvas, view, info, style, mid, frame.unit)
-    drawMarkers(canvas, view, info, mid, focus.first())
-    canvas.restore()
-    return view.rect
+/** A map box laid out in its own coordinates (origin at its top-left); placement happens when drawing. */
+internal class MapBox(private val view: MapView, private val input: MapInputs, private val focus: List<Coord>, private val unit: Float) {
+    val width get() = view.rect.width()
+    val height get() = view.rect.height()
+
+    fun draw(canvas: Canvas, style: OverlayStyle, slice: MapSlice) {
+        drawOutlines(canvas, view, slice, style)
+        canvas.save()
+        canvas.clipRect(view.rect)
+        val mid = midRoute(input, view.proj)
+        drawRoute(canvas, view, input, style, mid, unit)
+        drawMarkers(canvas, view, input, mid, focus.first())
+        canvas.restore()
+    }
 }
 
-private fun mapView(frame: Frame, focus: List<Coord>, proj: MapProjection, info: TransportInfo, style: OverlayStyle, slice: MapSlice): MapView {
+internal fun mapBox(frame: Frame, input: MapInputs, style: OverlayStyle, slice: MapSlice): MapBox? {
+    val focus = focusPoints(input)
+    if (focus.isEmpty()) return null
+    return MapBox(mapView(frame, focus, MapProjection.select(focus), input, style, slice), input, focus, frame.unit)
+}
+
+/** Draws the map box directly (export, camera); returns its bounds, or null when there is nothing to frame. */
+internal fun drawMap(canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle, slice: MapSlice): RectF? {
+    val box = mapBox(frame, info.mapInputs, style, slice) ?: return null
+    val rect = frame.placeMap(style.map, box.width, box.height)
+    canvas.save()
+    canvas.translate(rect.left, rect.top)
+    box.draw(canvas, style, slice)
+    canvas.restore()
+    return rect
+}
+
+private fun mapView(frame: Frame, focus: List<Coord>, proj: MapProjection, input: MapInputs, style: OverlayStyle, slice: MapSlice): MapView {
     val single = focus.size == 1
     val bounds = slice.singlePointBounds
     val framing = when {
@@ -146,7 +175,7 @@ private fun mapView(frame: Frame, focus: List<Coord>, proj: MapProjection, info:
     val spanY = ys.endInclusive - ys.start
     val minX = xs.start - padX
     val maxX = xs.endInclusive + padX
-    val minY = ys.start - spanY * (if (info.leg is Flight) 0.30f else 0.24f)
+    val minY = ys.start - spanY * (if (input.kind == RouteKind.FLIGHT) 0.30f else 0.24f)
     val maxY = ys.endInclusive + spanY * 0.24f
     val projW = maxX - minX
     val projH = maxY - minY
@@ -175,7 +204,7 @@ private fun mapView(frame: Frame, focus: List<Coord>, proj: MapProjection, info:
     val midLon = ((lons.min() + lons.max()) * 0.5).toFloat() - style.pan.x * lonRange.toFloat().coerceAtLeast(2f) / zoom
     val halfLon = boxW / scale / 0.012f + 6f
     return MapView(
-        rect = frame.place(style.map, boxW, boxH, frame.mapMargin, minBound),
+        rect = RectF(0f, 0f, boxW, boxH),
         proj = proj,
         scale = scale,
         center = ((minX + maxX) * 0.5f - style.pan.x * projW / zoom) to ((minY + maxY) * 0.5f - style.pan.y * projH / zoom),
@@ -289,11 +318,11 @@ private fun projectRing(ring: PackedRing, view: MapView, closePoly: Boolean, out
     }
 }
 
-private fun drawRoute(canvas: Canvas, view: MapView, info: TransportInfo, style: OverlayStyle, mid: Coord?, unit: Float) {
+private fun drawRoute(canvas: Canvas, view: MapView, input: MapInputs, style: OverlayStyle, mid: Coord?, unit: Float) {
     val stroke = max(2.2f, 0.01f * view.rect.width())
     val routeLum = ColorUtils.calculateLuminance(style.routeColor)
     val path = Path()
-    val track = info.groundTrack
+    val track = input.track
     if (track.isNotEmpty()) {
         for (poly in track) {
             var prevLon = view.proj.normalizeLon(poly[0].lon)
@@ -309,8 +338,8 @@ private fun drawRoute(canvas: Canvas, view: MapView, info: TransportInfo, style:
         canvas.drawPath(path, strokePaint(stroke, style.routeColor))
         return
     }
-    val start = info.journey?.from?.coord ?: return
-    val end = info.journey?.to?.coord ?: return
+    val start = input.from ?: return
+    val end = input.to ?: return
     val (sx, sy) = view.x(start) to view.y(start)
     val (ex, ey) = view.x(end) to view.y(end)
     path.moveTo(sx, sy)
@@ -327,12 +356,12 @@ private fun drawRoute(canvas: Canvas, view: MapView, info: TransportInfo, style:
     canvas.drawPath(path, strokePaint(stroke, style.routeColor).apply { pathEffect = dash })
 }
 
-private fun drawMarkers(canvas: Canvas, view: MapView, info: TransportInfo, mid: Coord?, fallback: Coord) {
+private fun drawMarkers(canvas: Canvas, view: MapView, input: MapInputs, mid: Coord?, fallback: Coord) {
     val r = max(6f, 0.04f * view.rect.width())
-    val start = info.journey?.from?.coord
-    val end = info.journey?.to?.coord
-    if (info.leg is Spot || (start == null && end == null)) {
-        val p = info.photo.coord ?: fallback
+    val start = input.from
+    val end = input.to
+    if (input.kind == RouteKind.SPOT || (start == null && end == null)) {
+        val p = input.photo ?: fallback
         bullseye(canvas, view.x(p), view.y(p), r, SKY)
         return
     }
@@ -341,7 +370,7 @@ private fun drawMarkers(canvas: Canvas, view: MapView, info: TransportInfo, mid:
     val (ex, ey) = view.x(end) to view.y(end)
     bullseye(canvas, ex, ey, r, CORAL)
     val midXY = mid?.let { view.x(it) to view.y(it) }
-    if (info.leg is Flight) {
+    if (input.kind == RouteKind.FLIGHT) {
         val (px, py) = midXY ?: (sx to sy)
         if (midXY != null) bullseye(canvas, sx, sy, r, SKY)
         val heading = Math.toDegrees(atan2((ey - py).toDouble(), (ex - px).toDouble())).toFloat() + 90f
