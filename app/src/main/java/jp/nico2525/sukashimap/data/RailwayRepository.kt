@@ -1,714 +1,347 @@
 package jp.nico2525.sukashimap.data
 
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.util.JsonReader
 import jp.nico2525.sukashimap.model.Coord
+import jp.nico2525.sukashimap.model.Place
+import jp.nico2525.sukashimap.model.Train
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.StringReader
 import java.util.PriorityQueue
 import kotlin.math.hypot
 import kotlin.math.roundToLong
 
 data class StationRecord(
-    val id: Long,
-    val companyName: String,
-    val lineName: String,
-    val stationName: String,
+    val company: String,
+    val line: String,
+    val name: String,
     val groupCode: String,
-    val latitude: Double,
-    val longitude: Double
+    val coord: Coord,
 ) {
-    val lineKey: String get() = "$companyName::$lineName"
-    val dropdownLabel: String get() = "$stationName ($companyName $lineName)"
+    val lineKey: String get() = "$company::$line"
+    val place: Place get() = Place(name, groupCode, coord)
 }
 
-data class RailwayLineEntry(
-    val companyName: String,
-    val lineName: String
-) {
-    val lineKey: String get() = "$companyName::$lineName"
-    val displayLabel: String get() = "$lineName ($companyName)"
-}
+data class RailLine(val company: String, val line: String)
 
-data class TrainRouteCalculationResult(
-    val polylines: List<List<Coord>>,
-    val candidateViaLines: List<String>,
-    val autoDetectedLineName: String? = null,
-    val autoDetectedCompany: String? = null
+/** Resolved rail track plus the transfer lines the user may force, and the line detected for direct trips. */
+data class RailRoute(
+    val track: List<List<Coord>>,
+    val candidates: List<String>,
+    val detected: RailLine? = null,
 )
 
+private const val STATION_COLUMNS = "company_name, line_name, station_name, group_code, latitude, longitude"
+private const val TOKYO_LAT = 35.681236
+private const val TOKYO_LON = 139.767125
+
+private fun Cursor.toStation() = StationRecord(
+    getString(0).orEmpty(), getString(1).orEmpty(), getString(2).orEmpty(), getString(3).orEmpty(), Coord(getDouble(5), getDouble(4)),
+)
+
+/** Squared-degree distance ordering from [ref] (Tokyo when outside Japan); binds four arguments. */
+private const val DIST_ORDER = "(latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?)"
+
+private fun distArgs(ref: Coord?): List<Double> {
+    val lat = ref?.lat?.takeIf { it in 20.0..46.5 } ?: TOKYO_LAT
+    val lon = ref?.lon?.takeIf { it in 122.0..154.0 } ?: TOKYO_LON
+    return listOf(lat, lat, lon, lon)
+}
+
 class RailwayRepository(private val context: Context) {
-    private val initMutex = Mutex()
-    @Volatile
-    private var database: SQLiteDatabase? = null
+    private val db = lazy { context.openAssetDatabase("railways.db", "sukashi_railways_v1.db", 1_000_000L) }
 
-    private data class CachedTransferGraph(
-        val groupToLineKeys: Map<String, List<String>>,
-        val lineKeyToGroups: Map<String, List<String>>
-    )
+    /** Station group ↔ line-key adjacency for transfer search. */
+    private val graph = lazy {
+        val groupToLines = HashMap<String, MutableSet<String>>(4096)
+        val lineToGroups = HashMap<String, MutableSet<String>>(1024)
+        db.value.rows("SELECT group_code, company_name, line_name FROM stations WHERE group_code != ''", emptyList()) {
+            Triple(it.getString(0), it.getString(1), it.getString(2))
+        }.forEach { (group, company, line) ->
+            groupToLines.getOrPut(group) { linkedSetOf() }.add("$company::$line")
+            lineToGroups.getOrPut("$company::$line") { linkedSetOf() }.add(group)
+        }
+        groupToLines to lineToGroups
+    }
 
-    @Volatile
-    private var cachedGraph: CachedTransferGraph? = null
+    private suspend fun <T> io(block: SQLiteDatabase.() -> T): T = withContext(Dispatchers.IO) { db.value.block() }
+
+    suspend fun searchLines(query: String, ref: Coord?, limit: Int = 30): List<RailLine> = io {
+        val q = query.trim()
+        val (where, rank, args) = if (q.isEmpty()) {
+            Triple("", "CASE WHEN line_name LIKE '%新幹線%' THEN 0 ELSE 1 END", emptyList())
+        } else {
+            Triple(
+                "WHERE line_name LIKE ? OR company_name LIKE ?",
+                "CASE WHEN line_name = ? THEN 0 WHEN line_name LIKE ? THEN 1 ELSE 2 END",
+                listOf("%$q%", "%$q%", q, "$q%"),
+            )
+        }
+        rows(
+            "SELECT company_name, line_name, MIN($DIST_ORDER) AS dist2 FROM stations $where " +
+                "GROUP BY company_name, line_name ORDER BY $rank, dist2 ASC LIMIT ?",
+            distArgs(ref) + args + limit,
+        ) { RailLine(it.getString(0), it.getString(1)) }
+    }
+
+    /** Stations by name; with an empty query, the chosen line's (corridor's) stations nearest to [ref]. */
+    suspend fun searchStations(query: String, line: String, company: String, ref: Coord?, limit: Int = 30): List<StationRecord> = io {
+        val q = query.trim().removeSuffix("駅")
+        val corridor = expandedCorridorLines(line)
+        val where = mutableListOf<String>()
+        val args = mutableListOf<Any>()
+        if (q.isNotEmpty()) {
+            where += "station_name LIKE ?"
+            args += "%$q%"
+        } else if (line.isNotBlank()) {
+            where += "line_name IN (${corridor.joinToString(",") { "?" }})"
+            args += corridor
+        }
+        if (company.isNotBlank()) {
+            where += "company_name = ?"
+            args += company.trim()
+        }
+        val rank = if (q.isNotEmpty()) "CASE WHEN station_name = ? THEN 0 WHEN station_name LIKE ? THEN 1 ELSE 2 END, " else ""
+        val rankArgs = if (q.isNotEmpty()) listOf(q, "$q%") else emptyList()
+        val clause = if (where.isEmpty()) "" else "WHERE " + where.joinToString(" AND ")
+        val found = rows(
+            "SELECT $STATION_COLUMNS FROM stations $clause ORDER BY $rank$DIST_ORDER ASC LIMIT ?",
+            args + rankArgs + distArgs(ref) + (if (q.isNotEmpty()) limit * 2 else limit),
+        ) { it.toStation() }
+        if (q.isEmpty() || corridor.isEmpty()) {
+            found.take(limit)
+        } else {
+            found.sortedWith(compareBy<StationRecord> { if (it.line in corridor) 0 else 1 }.thenBy { if (it.name == q) 0 else 1 }).take(limit)
+        }
+    }
+
+    /** Shortest rail track between the train's stations; direct line or Shinkansen corridor first, else transfers. */
+    suspend fun route(train: Train): RailRoute = io {
+        val start = train.from.coord
+        val end = train.to.coord
+        if (start == null || end == null) return@io RailRoute(emptyList(), emptyList())
+        val depStations = stationLines(train.from, start)
+        val arrStations = stationLines(train.to, end)
+        // Keyed by company::line so "本線" / "空港線" of different operators never merge.
+        val shared = depStations.map { it.lineKey }.toSet() intersect arrStations.map { it.lineKey }.toSet()
+        val corridor = SHINKANSEN_CORRIDORS.firstOrNull { c -> depStations.any { it.line in c } && arrStations.any { it.line in c } }
+        val direct = when {
+            shared.isNotEmpty() -> {
+                val preferred = shared.firstOrNull { it == "${train.company}::${train.line.trim()}" }
+                    ?: shared.firstOrNull { it.endsWith("::${train.line.trim()}") } ?: shared.first()
+                val (company, line) = preferred.split("::", limit = 2)
+                RailRoute(track(setOf(preferred), emptySet(), start, end), emptyList(), RailLine(company, line))
+            }
+            corridor != null -> depStations.first { it.line in corridor }.let {
+                RailRoute(track(emptySet(), corridor, start, end), emptyList(), RailLine(it.company, it.line))
+            }
+            else -> null
+        }
+        if (direct != null && direct.track.isNotEmpty()) return@io direct
+
+        val transfer = transferLines(
+            train.from.code.ifBlank { depStations.firstOrNull()?.groupCode.orEmpty() },
+            train.to.code.ifBlank { arrStations.firstOrNull()?.groupCode.orEmpty() },
+        )
+        val active = train.via.ifEmpty { transfer.first }.toSet()
+        val forced = track(active, corridorsOf(active), start, end)
+        // Through-service lines (e.g. 湘南新宿ライン) omit the trunk tracks they run on; widen to all candidates.
+        val widened = if (forced.isEmpty() && train.via.isEmpty() && transfer.second.isNotEmpty()) {
+            transfer.second.toSet().let { track(it, corridorsOf(it), start, end) }
+        } else {
+            forced
+        }
+        RailRoute(widened, transfer.second, direct?.detected)
+    }
+
+    private fun SQLiteDatabase.stationLines(place: Place, near: Coord): List<StationRecord> {
+        if (place.code.isNotBlank()) {
+            rows("SELECT $STATION_COLUMNS FROM stations WHERE group_code = ?", listOf(place.code)) { it.toStation() }
+                .let { if (it.isNotEmpty()) return it }
+        }
+        val name = place.name.trim().removeSuffix("駅").ifEmpty { return emptyList() }
+        return rows(
+            "SELECT $STATION_COLUMNS FROM stations WHERE station_name = ? ORDER BY $DIST_ORDER ASC LIMIT 15",
+            listOf(name, near.lat, near.lat, near.lon, near.lon),
+        ) { it.toStation() }
+    }
+
+    /** BFS over line changes: (shortest path's line keys, every line key within one extra transfer). */
+    private fun transferLines(startGroup: String, endGroup: String): Pair<List<String>, List<String>> {
+        if (startGroup.isBlank() || endGroup.isBlank() || startGroup == endGroup) return emptyList<String>() to emptyList()
+        val (groupToLines, lineToGroups) = graph.value
+        val queue = ArrayDeque(listOf(startGroup to emptyList<String>()))
+        val bestDepth = hashMapOf(startGroup to 0)
+        var minHops = Int.MAX_VALUE
+        val paths = mutableListOf<List<String>>()
+        while (queue.isNotEmpty()) {
+            val (group, used) = queue.removeFirst()
+            if (used.size > minHops || used.size >= 5) continue
+            for (lineKey in groupToLines[group].orEmpty() - used.toSet()) {
+                val next = used + lineKey
+                val groups = lineToGroups[lineKey].orEmpty()
+                if (endGroup in groups) {
+                    minHops = minOf(minHops, next.size)
+                    if (next.size <= minHops + 1) paths += next
+                } else if (next.size < 4 && next.size < minHops) {
+                    groups.filter { (bestDepth[it] ?: Int.MAX_VALUE) >= next.size }.forEach {
+                        bestDepth[it] = next.size
+                        queue.add(it to next)
+                    }
+                }
+            }
+        }
+        val shortest = paths.minByOrNull { it.size } ?: return emptyList<String>() to emptyList()
+        return shortest to paths.filter { it.size <= shortest.size + 1 }.flatten().distinct().take(12)
+    }
+
+    /** Dijkstra over the line geometry, split at the stations and bridged across small gaps. */
+    private fun SQLiteDatabase.track(lineKeys: Set<String>, corridorLines: Set<String>, start: Coord, end: Coord): List<List<Coord>> {
+        val segments = lineKeys.map { it.split("::", limit = 2) }.filter { it.size == 2 }.flatMap { (company, line) ->
+            rows("SELECT geometry_json FROM railroad_sections WHERE company_name = ? AND line_name = ?", listOf(company, line)) { parseCoords(it.getString(0)) }
+        } + if (corridorLines.isEmpty()) emptyList() else rows(
+            "SELECT geometry_json FROM railroad_sections WHERE line_name IN (${corridorLines.joinToString(",") { "?" }})",
+            corridorLines.toList(),
+        ) { parseCoords(it.getString(0)) }
+        val graph = TrackGraph(segments.filter { it.size >= 2 }.flatMap { splitAt(it, start, end) })
+        val path = graph.shortestPath(start, end) ?: return emptyList()
+        // 40 m simplification: ~95% fewer vertices with no visible change.
+        return listOf(simplifyRdpMeters(path, 40.0))
+    }
 
     companion object {
-        const val TOKYO_LAT = 35.681236
-        const val TOKYO_LON = 139.767125
-
-        // Physically connected cross-JR Shinkansen corridors (excludes disconnected 西九州新幹線 gap)
-        private val shinkansenCorridors: List<Set<String>> = listOf(
+        /** Physically connected Shinkansen corridors (the detached 西九州新幹線 is excluded). */
+        private val SHINKANSEN_CORRIDORS: List<Set<String>> = listOf(
             setOf("東海道新幹線", "山陽新幹線", "九州新幹線"),
             setOf("北陸新幹線", "上越新幹線", "東北新幹線"),
-            setOf("東北新幹線", "北海道新幹線", "山形新幹線", "秋田新幹線", "上越新幹線")
+            setOf("東北新幹線", "北海道新幹線", "山形新幹線", "秋田新幹線", "上越新幹線"),
         )
+
+        private fun corridorsOf(lineKeys: Set<String>): Set<String> =
+            lineKeys.flatMap { key -> SHINKANSEN_CORRIDORS.filter { key.substringAfter("::") in it }.flatten() }.toSet()
 
         fun expandedCorridorLines(lineName: String): Set<String> {
             val clean = lineName.substringAfter("::").trim()
             if (clean.isEmpty()) return emptySet()
-            val matched = shinkansenCorridors.filter { clean in it }.flatten().toSet()
-            return if (matched.isNotEmpty()) matched else setOf(clean)
+            return SHINKANSEN_CORRIDORS.filter { clean in it }.flatten().toSet().ifEmpty { setOf(clean) }
         }
 
-        fun formatViaChipLabel(lineKey: String): String {
-            val parts = lineKey.split("::", limit = 2)
-            return if (parts.size == 2) "${parts[1]} (${parts[0]})" else lineKey
-        }
+        fun formatViaChipLabel(lineKey: String): String =
+            lineKey.split("::", limit = 2).let { if (it.size == 2) "${it[1]} (${it[0]})" else lineKey }
     }
+}
 
-    private suspend fun getDb(): SQLiteDatabase = withContext(Dispatchers.IO) {
-        database?.takeIf { it.isOpen }?.let { return@withContext it }
-        initMutex.withLock {
-            database?.takeIf { it.isOpen }?.let { return@withLock it }
-            val dbFile = context.getDatabasePath("sukashi_railways_v1.db")
-            if (!dbFile.exists() || dbFile.length() < 1_000_000L) {
-                dbFile.parentFile?.mkdirs()
-                val tmp = File(dbFile.parentFile, "sukashi_railways_v1.db.tmp")
-                context.assets.open("railways.db").use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                }
-                if (dbFile.exists()) dbFile.delete()
-                tmp.renameTo(dbFile)
-            }
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).also {
-                database = it
-            }
-        }
-    }
-
-    private fun getTransferGraph(db: SQLiteDatabase): CachedTransferGraph {
-        cachedGraph?.let { return it }
-        synchronized(this) {
-            cachedGraph?.let { return it }
-            val groupToLines = HashMap<String, MutableList<String>>(4096)
-            val lineToGroups = HashMap<String, MutableList<String>>(1024)
-            db.rawQuery("SELECT group_code, company_name, line_name FROM stations WHERE group_code != ''", null).use { c ->
-                while (c.moveToNext()) {
-                    val g = c.getString(0)
-                    val key = "${c.getString(1)}::${c.getString(2)}"
-                    val gl = groupToLines.getOrPut(g) { mutableListOf() }
-                    if (key !in gl) gl.add(key)
-                    val lg = lineToGroups.getOrPut(key) { mutableListOf() }
-                    if (g !in lg) lg.add(g)
-                }
-            }
-            return CachedTransferGraph(groupToLines, lineToGroups).also { cachedGraph = it }
-        }
-    }
-
-    suspend fun searchLines(
-        query: String,
-        refLat: Double? = null,
-        refLon: Double? = null,
-        limit: Int = 30
-    ): List<RailwayLineEntry> = withContext(Dispatchers.IO) {
-        val q = query.trim()
-        val rLat = refLat?.takeIf { it in 20.0..46.5 } ?: TOKYO_LAT
-        val rLon = refLon?.takeIf { it in 122.0..154.0 } ?: TOKYO_LON
-        val db = getDb()
-        val sql = if (q.isEmpty()) {
-            """
-            SELECT company_name, line_name, MIN((latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?)) AS dist2
-            FROM stations
-            GROUP BY company_name, line_name
-            ORDER BY CASE WHEN line_name LIKE '%新幹線%' THEN 0 ELSE 1 END, dist2 ASC
-            LIMIT ?
-            """.trimIndent()
-        } else {
-            """
-            SELECT company_name, line_name, MIN((latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?)) AS dist2
-            FROM stations
-            WHERE line_name LIKE ? OR company_name LIKE ?
-            GROUP BY company_name, line_name
-            ORDER BY CASE
-                WHEN line_name = ? THEN 0
-                WHEN line_name LIKE ? THEN 1
-                ELSE 2
-            END, dist2 ASC
-            LIMIT ?
-            """.trimIndent()
-        }
-        val args = if (q.isEmpty()) {
-            arrayOf(rLat.toString(), rLat.toString(), rLon.toString(), rLon.toString(), limit.toString())
-        } else {
-            arrayOf(
-                rLat.toString(), rLat.toString(), rLon.toString(), rLon.toString(),
-                "%$q%", "%$q%", q, "$q%", limit.toString()
-            )
-        }
-        val list = mutableListOf<RailwayLineEntry>()
-        db.rawQuery(sql, args).use { c ->
-            while (c.moveToNext()) {
-                list.add(RailwayLineEntry(c.getString(0), c.getString(1)))
-            }
-        }
-        list
-    }
-
-    suspend fun searchStations(
-        query: String,
-        preferredLineName: String = "",
-        preferredCompany: String = "",
-        refLat: Double? = null,
-        refLon: Double? = null,
-        limit: Int = 30
-    ): List<StationRecord> = withContext(Dispatchers.IO) {
-        val q = query.trim().removeSuffix("駅")
-        val rLat = refLat?.takeIf { it in 20.0..46.5 } ?: TOKYO_LAT
-        val rLon = refLon?.takeIf { it in 122.0..154.0 } ?: TOKYO_LON
-        val db = getDb()
-
-        val prefCorridor = expandedCorridorLines(preferredLineName)
-        val company = preferredCompany.trim()
-        val results = mutableListOf<StationRecord>()
-
-        if (q.isEmpty() && preferredLineName.isNotBlank()) {
-            val ph = prefCorridor.joinToString(",") { "?" }
-            val companyClause = if (company.isNotBlank()) "AND company_name = ?" else ""
-            val args = buildList {
-                addAll(prefCorridor)
-                if (company.isNotBlank()) add(company)
-                addAll(listOf(rLat.toString(), rLat.toString(), rLon.toString(), rLon.toString(), limit.toString()))
-            }.toTypedArray()
-            db.rawQuery(
-                """
-                SELECT id, company_name, line_name, station_name, group_code, latitude, longitude
-                FROM stations
-                WHERE line_name IN ($ph) $companyClause
-                ORDER BY (latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?) ASC
-                LIMIT ?
-                """.trimIndent(),
-                args
-            ).use { c ->
-                while (c.moveToNext()) results.add(c.toStationRecord())
-            }
-            return@withContext results
-        }
-
-        if (q.isEmpty()) {
-            val companyClause = if (company.isNotBlank()) "WHERE company_name = ?" else ""
-            val args = buildList {
-                if (company.isNotBlank()) add(company)
-                addAll(listOf(rLat.toString(), rLat.toString(), rLon.toString(), rLon.toString(), limit.toString()))
-            }.toTypedArray()
-            db.rawQuery(
-                """
-                SELECT id, company_name, line_name, station_name, group_code, latitude, longitude
-                FROM stations
-                $companyClause
-                ORDER BY (latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?) ASC
-                LIMIT ?
-                """.trimIndent(),
-                args
-            ).use { c ->
-                while (c.moveToNext()) results.add(c.toStationRecord())
-            }
-            return@withContext results
-        }
-
-        val companyClause = if (company.isNotBlank()) "AND company_name = ?" else ""
-        val args = buildList {
-            add("%$q%")
-            if (company.isNotBlank()) add(company)
-            add(q)
-            add("$q%")
-            add(rLat.toString())
-            add(rLat.toString())
-            add(rLon.toString())
-            add(rLon.toString())
-            add((limit * 2).toString())
-        }.toTypedArray()
-        db.rawQuery(
-            """
-            SELECT id, company_name, line_name, station_name, group_code, latitude, longitude
-            FROM stations
-            WHERE station_name LIKE ? $companyClause
-            ORDER BY CASE
-                WHEN station_name = ? THEN 0
-                WHEN station_name LIKE ? THEN 1
-                ELSE 2
-            END,
-            (latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?) ASC
-            LIMIT ?
-            """.trimIndent(),
-            args
-        ).use { c ->
-            while (c.moveToNext()) results.add(c.toStationRecord())
-        }
-
-        if (prefCorridor.isNotEmpty()) {
-            results.sortedWith(
-                compareBy<StationRecord> { if (it.lineName in prefCorridor) 0 else 1 }
-                    .thenBy { if (it.stationName == q) 0 else 1 }
-            ).take(limit)
-        } else {
-            results.take(limit)
-        }
-    }
-
-    suspend fun computeTrainRoute(
-        depStationName: String,
-        depLat: Double?,
-        depLon: Double?,
-        depGroupCode: String,
-        arrStationName: String,
-        arrLat: Double?,
-        arrLon: Double?,
-        arrGroupCode: String,
-        preferredLineName: String,
-        preferredCompany: String,
-        selectedViaLines: List<String>,
-        isAutoShortest: Boolean
-    ): TrainRouteCalculationResult = withContext(Dispatchers.IO) {
-        if (depLat == null || depLon == null || arrLat == null || arrLon == null) {
-            return@withContext TrainRouteCalculationResult(emptyList(), emptyList())
-        }
-        val db = getDb()
-        val depStations = queryStationLines(db, depStationName, depGroupCode, depLat, depLon)
-        val arrStations = queryStationLines(db, arrStationName, arrGroupCode, arrLat, arrLon)
-
-        // Key strictly by company_name::line_name to prevent "本線" / "空港線" / "東西線" operator collisions!
-        val depKeys = depStations.map { it.lineKey }.toSet()
-        val arrKeys = arrStations.map { it.lineKey }.toSet()
-        val directSharedKeys = depKeys.intersect(arrKeys)
-
-        val corridorMatch = shinkansenCorridors.firstOrNull { corr ->
-            depStations.any { it.lineName in corr } && arrStations.any { it.lineName in corr }
-        }
-
-        var autoLine: String? = null
-        var autoCompany: String? = null
-        val candidateVias = mutableListOf<String>()
-
-        var polylines: List<List<Coord>> = emptyList()
-
-        // Try direct shared (company, line) or connected Shinkansen corridor first
-        if (directSharedKeys.isNotEmpty()) {
-            val preferredKey =
-                if (preferredCompany.isNotBlank()) "$preferredCompany::${preferredLineName.trim()}" else ""
-            val chosenKey = directSharedKeys.firstOrNull { it == preferredKey }
-                ?: directSharedKeys.firstOrNull { it.endsWith("::${preferredLineName.trim()}") }
-                ?: directSharedKeys.first()
-            val parts = chosenKey.split("::", limit = 2)
-            autoCompany = parts.getOrNull(0)
-            autoLine = parts.getOrNull(1)
-            polylines = extractShortestTrackCorridorByKeys(
-                db = db,
-                lineKeys = setOf(chosenKey),
-                corridorLineNames = emptySet(),
-                start = Coord(depLon, depLat),
-                end = Coord(arrLon, arrLat)
-            )
-        } else if (corridorMatch != null) {
-            val depShinkansen = depStations.first { it.lineName in corridorMatch }
-            autoCompany = depShinkansen.companyName
-            autoLine = depShinkansen.lineName
-            polylines = extractShortestTrackCorridorByKeys(
-                db = db,
-                lineKeys = emptySet(),
-                corridorLineNames = corridorMatch,
-                start = Coord(depLon, depLat),
-                end = Coord(arrLon, arrLat)
-            )
-        }
-
-        // If not on a single line/corridor (or disconnected), run cached transfer graph BFS!
-        if (polylines.isEmpty()) {
-            val startGroup = depGroupCode.ifBlank { depStations.firstOrNull()?.groupCode.orEmpty() }
-            val endGroup = arrGroupCode.ifBlank { arrStations.firstOrNull()?.groupCode.orEmpty() }
-            val transfer = discoverTransferLines(db, startGroup, endGroup)
-            candidateVias.addAll(transfer.allCandidateLineKeys)
-
-            val activeKeys = if (!isAutoShortest && selectedViaLines.isNotEmpty()) {
-                selectedViaLines.toSet()
-            } else {
-                transfer.shortestPathLineKeys.toSet()
-            }
-            val expandedNames = activeKeys.map { it.substringAfter("::") }
-                .flatMap { shinkansenCorridors.filter { corr -> it in corr }.flatten() }
-                .toSet()
-
-            polylines = extractShortestTrackCorridorByKeys(
-                db = db,
-                lineKeys = activeKeys,
-                corridorLineNames = expandedNames,
-                start = Coord(depLon, depLat),
-                end = Coord(arrLon, arrLat)
-            )
-
-            // Fallback for virtual/through-service JR lines whose physical sections are split across
-            // underlying trunk lines (e.g. 湘南新宿ライン omitting Osaki–Yokohama 東海道線 tracks)
-            if (polylines.isEmpty() && (isAutoShortest || selectedViaLines.isEmpty()) && transfer.allCandidateLineKeys.isNotEmpty()) {
-                val allKeys = transfer.allCandidateLineKeys.toSet()
-                val allExpandedNames = allKeys.map { it.substringAfter("::") }
-                    .flatMap { shinkansenCorridors.filter { corr -> it in corr }.flatten() }
-                    .toSet()
-                polylines = extractShortestTrackCorridorByKeys(
-                    db = db,
-                    lineKeys = allKeys,
-                    corridorLineNames = allExpandedNames,
-                    start = Coord(depLon, depLat),
-                    end = Coord(arrLon, arrLat)
-                )
-            }
-        }
-
-        TrainRouteCalculationResult(
-            polylines = polylines,
-            candidateViaLines = candidateVias,
-            autoDetectedLineName = autoLine,
-            autoDetectedCompany = autoCompany
-        )
-    }
-
-    private data class TransferResult(
-        val shortestPathLineKeys: List<String>,
-        val allCandidateLineKeys: List<String>
-    )
-
-    private fun discoverTransferLines(
-        db: SQLiteDatabase,
-        startGroup: String,
-        endGroup: String
-    ): TransferResult {
-        if (startGroup.isBlank() || endGroup.isBlank() || startGroup == endGroup) {
-            return TransferResult(emptyList(), emptyList())
-        }
-        val graph = getTransferGraph(db)
-
-        data class BfsNode(val group: String, val lineKeysUsed: List<String>)
-        val queue = ArrayDeque<BfsNode>()
-        val bestDepth = HashMap<String, Int>()
-        queue.add(BfsNode(startGroup, emptyList()))
-        bestDepth[startGroup] = 0
-
-        var minHops = Int.MAX_VALUE
-        val validPaths = mutableListOf<List<String>>()
-
-        while (queue.isNotEmpty()) {
-            val cur = queue.removeFirst()
-            if (cur.lineKeysUsed.size > minHops || cur.lineKeysUsed.size >= 5) continue
-
-            val linesHere = graph.groupToLineKeys[cur.group].orEmpty()
-            for (lineKey in linesHere) {
-                if (lineKey in cur.lineKeysUsed) continue
-                val nextLines = cur.lineKeysUsed + lineKey
-                val nextGroups = graph.lineKeyToGroups[lineKey].orEmpty()
-                if (endGroup in nextGroups) {
-                    if (nextLines.size < minHops) {
-                        minHops = nextLines.size
-                    }
-                    if (nextLines.size <= minHops + 1) {
-                        validPaths.add(nextLines)
-                    }
-                    continue
-                }
-                if (nextLines.size < 4 && nextLines.size < minHops) {
-                    for (ng in nextGroups) {
-                        val prev = bestDepth[ng]
-                        if (prev == null || nextLines.size <= prev) {
-                            bestDepth[ng] = nextLines.size
-                            queue.add(BfsNode(ng, nextLines))
-                        }
-                    }
-                }
-            }
-        }
-
-        if (validPaths.isEmpty()) return TransferResult(emptyList(), emptyList())
-        val shortest = validPaths.minBy { it.size }
-        val candidates = validPaths
-            .filter { it.size <= shortest.size + 1 }
-            .flatten()
-            .distinct()
-            .take(12)
-        return TransferResult(shortest, candidates)
-    }
-
-    private fun extractShortestTrackCorridorByKeys(
-        db: SQLiteDatabase,
-        lineKeys: Set<String>,
-        corridorLineNames: Set<String>,
-        start: Coord,
-        end: Coord
-    ): List<List<Coord>> {
-        if (lineKeys.isEmpty() && corridorLineNames.isEmpty()) return emptyList()
-
-        val rawSegments = mutableListOf<List<Coord>>()
-        for (key in lineKeys) {
-            val parts = key.split("::", limit = 2)
-            if (parts.size == 2) {
-                db.rawQuery(
-                    "SELECT geometry_json FROM railroad_sections WHERE company_name = ? AND line_name = ?",
-                    arrayOf(parts[0], parts[1])
-                ).use { c ->
-                    while (c.moveToNext()) {
-                        val seg = parseCoordArray(c.getString(0))
-                        if (seg.size >= 2) rawSegments.add(seg)
-                    }
-                }
-            }
-        }
-        if (corridorLineNames.isNotEmpty()) {
-            val ph = corridorLineNames.joinToString(",") { "?" }
-            db.rawQuery(
-                "SELECT geometry_json FROM railroad_sections WHERE line_name IN ($ph)",
-                corridorLineNames.toTypedArray()
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val seg = parseCoordArray(c.getString(0))
-                    if (seg.size >= 2) rawSegments.add(seg)
-                }
-            }
-        }
-        if (rawSegments.isEmpty()) return emptyList()
-
-        fun quantKey(pt: Coord): Long {
-            val qx = (pt.lon * 400.0).roundToLong()
-            val qy = (pt.lat * 400.0).roundToLong()
-            return (qx shl 32) xor (qy and 0xFFFFFFFFL)
-        }
-
-        // Simultaneously project BOTH start and end onto continuous sub-edges [seg[i], seg[i+1]]
-        // and slice in sorted parameter order so reverse-order stations on the same 500-vertex section work 100%!
-        val splitSegments = ArrayList<List<Coord>>(rawSegments.size + 8)
-        for (seg in rawSegments) {
-            val splits = mutableListOf<Triple<Int, Double, Coord>>() // (edgeIndex, t, projectedPoint)
-            for (target in listOf(start, end)) {
-                var bestEdge = -1
-                var bestT = 0.0
-                var bestDist = Double.MAX_VALUE
-                var bestProj = target
-                for (i in 0 until seg.lastIndex) {
-                    val a = seg[i]
-                    val b = seg[i + 1]
-                    val dx = b.lon - a.lon
-                    val dy = b.lat - a.lat
-                    val len2 = dx * dx + dy * dy
-                    val t = if (len2 < 1e-12) 0.0 else (((target.lon - a.lon) * dx + (target.lat - a.lat) * dy) / len2).coerceIn(0.0, 1.0)
-                    val px = a.lon + t * dx
-                    val py = a.lat + t * dy
-                    val d = hypot(target.lon - px, target.lat - py)
-                    if (d < bestDist) {
-                        bestDist = d
-                        bestEdge = i
-                        bestT = t
-                        bestProj = Coord(px, py)
-                    }
-                }
-                if (bestEdge >= 0 && bestDist < 0.015) {
-                    // Only split interior if not already at start/end of the whole segment
-                    val isAtFirst = bestEdge == 0 && bestT < 0.02
-                    val isAtLast = bestEdge == seg.lastIndex - 1 && bestT > 0.98
-                    if (!isAtFirst && !isAtLast) {
-                        splits.add(Triple(bestEdge, bestT, bestProj))
-                    }
-                }
-            }
-
-            if (splits.isEmpty()) {
-                splitSegments.add(seg)
-            } else {
-                val sortedSplits = splits.sortedWith(compareBy<Triple<Int, Double, Coord>> { it.first }.thenBy { it.second })
-                var curPiece = mutableListOf<Coord>()
-                var splitPtr = 0
-                for (i in 0 until seg.lastIndex) {
-                    curPiece.add(seg[i])
-                    while (splitPtr < sortedSplits.size && sortedSplits[splitPtr].first == i) {
-                        val sp = sortedSplits[splitPtr].third
-                        if (hypot(curPiece.last().lon - sp.lon, curPiece.last().lat - sp.lat) > 1e-6) {
-                            curPiece.add(sp)
-                        }
-                        if (curPiece.size >= 2) {
-                            splitSegments.add(curPiece)
-                        }
-                        curPiece = mutableListOf(sp)
-                        splitPtr++
-                    }
-                }
-                curPiece.add(seg.last())
-                if (curPiece.size >= 2) {
-                    splitSegments.add(curPiece)
-                }
-            }
-        }
-
-        data class Edge(val toNode: Long, val weight: Double, val coords: List<Coord>)
-        val nodeCoords = HashMap<Long, Coord>()
-        val adj = HashMap<Long, MutableList<Edge>>()
-
-        for (seg in splitSegments) {
-            val uPt = seg.first()
-            val vPt = seg.last()
-            val u = quantKey(uPt)
-            val v = quantKey(vPt)
-            nodeCoords.putIfAbsent(u, uPt)
-            nodeCoords.putIfAbsent(v, vPt)
-            var len = 0.0
-            for (i in 1 until seg.size) {
-                len += hypot(seg[i].lon - seg[i - 1].lon, seg[i].lat - seg[i - 1].lat)
-            }
-            adj.getOrPut(u) { mutableListOf() }.add(Edge(v, len, seg))
-            adj.getOrPut(v) { mutableListOf() }.add(Edge(u, len, seg.asReversed()))
-        }
-
-        val allNodes = nodeCoords.entries.toList()
-        for (i in allNodes.indices) {
-            val (idA, ptA) = allNodes[i]
-            val qxA = (ptA.lon * 400.0).roundToLong()
-            val qyA = (ptA.lat * 400.0).roundToLong()
-            for (dx in -2L..2L) {
-                for (dy in -2L..2L) {
-                    if (dx == 0L && dy == 0L) continue
-                    val neighborKey = ((qxA + dx) shl 32) xor ((qyA + dy) and 0xFFFFFFFFL)
-                    val ptB = nodeCoords[neighborKey] ?: continue
-                    if (idA < neighborKey) {
-                        val gap = hypot(ptA.lon - ptB.lon, ptA.lat - ptB.lat)
-                        if (gap <= 0.008) {
-                            val bridge = listOf(ptA, ptB)
-                            adj.getOrPut(idA) { mutableListOf() }.add(Edge(neighborKey, gap * 3.0, bridge))
-                            adj.getOrPut(neighborKey) { mutableListOf() }.add(Edge(idA, gap * 3.0, bridge.asReversed()))
-                        }
-                    }
-                }
-            }
-        }
-
-        val startNode = nodeCoords.minByOrNull { (_, c) -> hypot(c.lon - start.lon, c.lat - start.lat) }?.key
-            ?: return emptyList()
-        val endNode = nodeCoords.minByOrNull { (_, c) -> hypot(c.lon - end.lon, c.lat - end.lat) }?.key
-            ?: return emptyList()
-        if (startNode == endNode) return listOf(listOf(start, end))
-
-        val dist = HashMap<Long, Double>()
-        val prevNode = HashMap<Long, Long>()
-        val prevEdge = HashMap<Long, List<Coord>>()
-        val pq = PriorityQueue<Pair<Long, Double>>(compareBy { it.second })
-
-        dist[startNode] = 0.0
-        pq.add(startNode to 0.0)
-
-        while (pq.isNotEmpty()) {
-            val (u, d) = pq.poll() ?: break
-            if (d > (dist[u] ?: Double.MAX_VALUE)) continue
-            if (u == endNode) break
-            for (edge in adj[u].orEmpty()) {
-                val nd = d + edge.weight
-                if (nd < (dist[edge.toNode] ?: Double.MAX_VALUE)) {
-                    dist[edge.toNode] = nd
-                    prevNode[edge.toNode] = u
-                    prevEdge[edge.toNode] = edge.coords
-                    pq.add(edge.toNode to nd)
-                }
-            }
-        }
-
-        if (!prevNode.containsKey(endNode)) return emptyList()
-
-        val orderedSegments = ArrayDeque<List<Coord>>()
-        var cur = endNode
-        while (cur != startNode) {
-            val seg = prevEdge[cur] ?: break
-            orderedSegments.addFirst(seg)
-            cur = prevNode[cur] ?: break
-        }
-
-        val stitched = ArrayList<Coord>(256)
-        for (seg in orderedSegments) {
-            for (pt in seg) {
-                val last = stitched.lastOrNull()
-                if (last == null || hypot(last.lon - pt.lon, last.lat - pt.lat) > 1e-5) {
-                    stitched.add(pt)
-                }
-            }
-        }
-        if (stitched.size < 2) return emptyList()
-        // Simplify to 40m precision (~95% vertex reduction, zero visual loss, fast rendering & compact DataStore!)
-        return listOf(RoutingAndPlaceService.simplifyRdpMeters(stitched, 40.0))
-    }
-
-    private fun queryStationLines(
-        db: SQLiteDatabase,
-        stationName: String,
-        groupCode: String,
-        lat: Double,
-        lon: Double
-    ): List<StationRecord> {
-        val list = mutableListOf<StationRecord>()
-        if (groupCode.isNotBlank()) {
-            db.rawQuery(
-                "SELECT id, company_name, line_name, station_name, group_code, latitude, longitude FROM stations WHERE group_code = ?",
-                arrayOf(groupCode)
-            ).use { c ->
-                while (c.moveToNext()) list.add(c.toStationRecord())
-            }
-            if (list.isNotEmpty()) return list
-        }
-        val clean = stationName.trim().removeSuffix("駅")
-        if (clean.isNotEmpty()) {
-            db.rawQuery(
-                """
-                SELECT id, company_name, line_name, station_name, group_code, latitude, longitude
-                FROM stations
-                WHERE station_name = ?
-                ORDER BY (latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?) ASC
-                LIMIT 15
-                """.trimIndent(),
-                arrayOf(clean, lat.toString(), lat.toString(), lon.toString(), lon.toString())
-            ).use { c ->
-                while (c.moveToNext()) list.add(c.toStationRecord())
-            }
-        }
-        return list
-    }
-
-    private fun parseCoordArray(json: String): List<Coord> {
-        val out = ArrayList<Coord>(32)
-        JsonReader(StringReader(json)).use { reader ->
+private fun parseCoords(json: String): List<Coord> = JsonReader(StringReader(json)).use { reader ->
+    buildList {
+        reader.beginArray()
+        while (reader.hasNext()) {
             reader.beginArray()
-            while (reader.hasNext()) {
-                reader.beginArray()
-                val lon = reader.nextDouble()
-                val lat = reader.nextDouble()
-                while (reader.hasNext()) reader.skipValue()
-                reader.endArray()
-                out.add(Coord(lon, lat))
-            }
+            val lon = reader.nextDouble()
+            add(Coord(lon, reader.nextDouble()))
+            while (reader.hasNext()) reader.skipValue()
             reader.endArray()
         }
-        return out
+        reader.endArray()
+    }
+}
+
+/**
+ * Splits [seg] where [start] and [end] project onto it (within ~1.5 km), in parameter order, so
+ * reverse-ordered stations on the same 500-vertex section still cut correctly.
+ */
+private fun splitAt(seg: List<Coord>, start: Coord, end: Coord): List<List<Coord>> {
+    data class Cut(val edge: Int, val t: Double, val at: Coord)
+    val cuts = listOf(start, end).mapNotNull { target ->
+        (0 until seg.lastIndex).map { i ->
+            val (a, b) = seg[i] to seg[i + 1]
+            val (dx, dy) = (b.lon - a.lon) to (b.lat - a.lat)
+            val len2 = dx * dx + dy * dy
+            val t = if (len2 < 1e-12) 0.0 else (((target.lon - a.lon) * dx + (target.lat - a.lat) * dy) / len2).coerceIn(0.0, 1.0)
+            val p = Coord(a.lon + t * dx, a.lat + t * dy)
+            Cut(i, t, p) to hypot(target.lon - p.lon, target.lat - p.lat)
+        }.minByOrNull { it.second }?.takeIf { it.second < 0.015 }?.first
+            ?.takeUnless { (it.edge == 0 && it.t < 0.02) || (it.edge == seg.lastIndex - 1 && it.t > 0.98) }
+    }.sortedWith(compareBy<Cut> { it.edge }.thenBy { it.t })
+    if (cuts.isEmpty()) return listOf(seg)
+    val pieces = mutableListOf<List<Coord>>()
+    var piece = mutableListOf<Coord>()
+    for (i in 0 until seg.lastIndex) {
+        piece.add(seg[i])
+        for (cut in cuts.filter { it.edge == i }) {
+            if (hypot(piece.last().lon - cut.at.lon, piece.last().lat - cut.at.lat) > 1e-6) piece.add(cut.at)
+            if (piece.size >= 2) pieces.add(piece)
+            piece = mutableListOf(cut.at)
+        }
+    }
+    piece.add(seg.last())
+    if (piece.size >= 2) pieces.add(piece)
+    return pieces
+}
+
+/** Undirected graph whose nodes are segment endpoints snapped to a 1/400° grid. */
+private class TrackGraph(segments: List<List<Coord>>) {
+    private class Edge(val to: Long, val weight: Double, val coords: List<Coord>)
+
+    private val nodes = HashMap<Long, Coord>()
+    private val adj = HashMap<Long, MutableList<Edge>>()
+
+    private fun key(qx: Long, qy: Long) = (qx shl 32) xor (qy and 0xFFFFFFFFL)
+    private fun key(c: Coord) = key((c.lon * 400.0).roundToLong(), (c.lat * 400.0).roundToLong())
+
+    private fun link(u: Long, v: Long, weight: Double, coords: List<Coord>) {
+        adj.getOrPut(u) { mutableListOf() }.add(Edge(v, weight, coords))
+        adj.getOrPut(v) { mutableListOf() }.add(Edge(u, weight, coords.asReversed()))
     }
 
-    private fun android.database.Cursor.toStationRecord(): StationRecord = StationRecord(
-        id = getLong(0),
-        companyName = getString(1) ?: "",
-        lineName = getString(2) ?: "",
-        stationName = getString(3) ?: "",
-        groupCode = getString(4) ?: "",
-        latitude = getDouble(5),
-        longitude = getDouble(6)
-    )
+    init {
+        for (seg in segments) {
+            val (u, v) = key(seg.first()) to key(seg.last())
+            nodes.putIfAbsent(u, seg.first())
+            nodes.putIfAbsent(v, seg.last())
+            link(u, v, seg.zipWithNext { a, b -> hypot(b.lon - a.lon, b.lat - a.lat) }.sum(), seg)
+        }
+        // Bridge endpoints that nearly touch (≤ 0.008°) so separately digitised sections connect.
+        for ((id, a) in nodes.entries.toList()) {
+            val (qx, qy) = (a.lon * 400.0).roundToLong() to (a.lat * 400.0).roundToLong()
+            for (dx in -2L..2L) for (dy in -2L..2L) {
+                val other = key(qx + dx, qy + dy)
+                val b = nodes[other] ?: continue
+                val gap = hypot(a.lon - b.lon, a.lat - b.lat)
+                if (id < other && gap <= 0.008) link(id, other, gap * 3.0, listOf(a, b))
+            }
+        }
+    }
+
+    fun shortestPath(start: Coord, end: Coord): List<Coord>? {
+        val from = nodes.minByOrNull { (_, c) -> hypot(c.lon - start.lon, c.lat - start.lat) }?.key ?: return null
+        val to = nodes.minByOrNull { (_, c) -> hypot(c.lon - end.lon, c.lat - end.lat) }?.key ?: return null
+        if (from == to) return listOf(start, end)
+        val dist = hashMapOf(from to 0.0)
+        val prev = HashMap<Long, Pair<Long, List<Coord>>>()
+        val queue = PriorityQueue<Pair<Long, Double>>(compareBy { it.second }).apply { add(from to 0.0) }
+        while (queue.isNotEmpty()) {
+            val (u, d) = queue.poll() ?: break
+            if (u == to) break
+            if (d > (dist[u] ?: Double.MAX_VALUE)) continue
+            for (edge in adj[u].orEmpty()) {
+                val nd = d + edge.weight
+                if (nd < (dist[edge.to] ?: Double.MAX_VALUE)) {
+                    dist[edge.to] = nd
+                    prev[edge.to] = u to edge.coords
+                    queue.add(edge.to to nd)
+                }
+            }
+        }
+        val chain = generateSequence(prev[to]) { prev[it.first] }.toList()
+        if (chain.isEmpty()) return null
+        val stitched = ArrayList<Coord>(256)
+        for (pt in chain.asReversed().flatMap { it.second }) {
+            val last = stitched.lastOrNull()
+            if (last == null || hypot(last.lon - pt.lon, last.lat - pt.lat) > 1e-5) stitched.add(pt)
+        }
+        return stitched.takeIf { it.size >= 2 }
+    }
 }

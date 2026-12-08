@@ -1,319 +1,209 @@
 package jp.nico2525.sukashimap.data
 
 import android.content.Context
-import android.util.JsonReader
+import jp.nico2525.sukashimap.model.Coord
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlin.math.abs
 
-/**
- * Compact, GC-friendly packed geographic ring/polyline:
- * [lon0, lat0, lon1, lat1, ...] with precomputed bounding box for O(1) frustum culling.
- */
+data class GeoBounds(val minLon: Double, val maxLon: Double, val minLat: Double, val maxLat: Double) {
+    companion object {
+        fun around(p: Coord, halfLon: Double, halfLat: Double) =
+            GeoBounds(p.lon - halfLon, p.lon + halfLon, p.lat - halfLat, p.lat + halfLat)
+    }
+}
+
+/** Packed `[lon0, lat0, lon1, lat1, ...]` ring with a precomputed bounding box for O(1) culling. */
 class PackedRing(
     val lonLatPairs: FloatArray,
     val minLon: Float,
     val maxLon: Float,
     val minLat: Float,
     val maxLat: Float,
-    val isClosedPolygon: Boolean
+    val isClosedPolygon: Boolean,
 ) {
     val pointCount: Int get() = lonLatPairs.size ushr 1
+    val bounds: GeoBounds get() = GeoBounds(minLon.toDouble(), maxLon.toDouble(), minLat.toDouble(), maxLat.toDouble())
+    val area: Float get() = (maxLon - minLon) * (maxLat - minLat)
 
-    fun containsPoint(lon: Double, lat: Double): Boolean {
-        val x = lon.toFloat()
-        val y = lat.toFloat()
-        if (!isClosedPolygon || x < minLon || x > maxLon || y < minLat || y > maxLat || pointCount < 3) return false
+    fun containsPoint(p: Coord): Boolean {
+        val x = p.lon.toFloat()
+        val y = p.lat.toFloat()
+        if (!isClosedPolygon || pointCount < 3 || x < minLon || x > maxLon || y < minLat || y > maxLat) return false
         var inside = false
-        val n = pointCount
-        var j = n - 1
-        for (i in 0 until n) {
-            val xi = lonLatPairs[i * 2]
-            val yi = lonLatPairs[i * 2 + 1]
-            val xj = lonLatPairs[j * 2]
-            val yj = lonLatPairs[j * 2 + 1]
-            val intersect = ((yi > y) != (yj > y)) &&
-                (x < (xj - xi) * (y - yi) / ((yj - yi).let { if (abs(it) < 1e-7f) 1e-7f else it }) + xi)
-            if (intersect) inside = !inside
+        var j = pointCount - 1
+        for (i in 0 until pointCount) {
+            val (xi, yi) = lonLatPairs[i * 2] to lonLatPairs[i * 2 + 1]
+            val (xj, yj) = lonLatPairs[j * 2] to lonLatPairs[j * 2 + 1]
+            val dy = (yj - yi).let { if (abs(it) < 1e-7f) 1e-7f else it }
+            if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / dy + xi) inside = !inside
             j = i
         }
         return inside
     }
 
-    fun isNearVertex(lon: Double, lat: Double, tolDeg: Float): Boolean {
-        val x = lon.toFloat()
-        val y = lat.toFloat()
+    fun isNearVertex(p: Coord, tolDeg: Float): Boolean {
+        val x = p.lon.toFloat()
+        val y = p.lat.toFloat()
         if (x < minLon - tolDeg || x > maxLon + tolDeg || y < minLat - tolDeg || y > maxLat + tolDeg) return false
-        val tol2 = tolDeg * tolDeg
-        val n = pointCount
-        for (i in 0 until n) {
+        return (0 until pointCount).any { i ->
             val dx = lonLatPairs[i * 2] - x
             val dy = lonLatPairs[i * 2 + 1] - y
-            if (dx * dx + dy * dy <= tol2) return true
+            dx * dx + dy * dy <= tolDeg * tolDeg
         }
-        return false
     }
+
+    fun covers(p: Coord, tolDeg: Float) = containsPoint(p) || isNearVertex(p, tolDeg)
 }
 
-data class CountryBoundEntry(
+@Serializable
+data class CountryBound(
     val id: String,
     val name: String,
     val minLat: Double,
     val maxLat: Double,
     val minLon: Double,
     val maxLon: Double,
-    val area: Double
-)
+    val area: Double,
+) {
+    val bounds: GeoBounds get() = GeoBounds(minLon, maxLon, minLat, maxLat)
+}
 
-data class CountryPolygonEntry(
-    val id: String,
-    val ring: PackedRing
-)
+enum class MapAsset(val file: String) {
+    JAPAN_COAST("japan_coastline_highres.bin"),
+    JAPAN_PREFECTURES("japan_prefectures.bin"),
+    JAPAN_WATER("japan_waterbodies.bin"),
+    US_STATES("us_states.bin"),
+    WORLD_FINE("world_map_fine.bin"),
+    WORLD_COARSE("world_map_coarse.bin"),
+}
+
+/** Cached lookups stay on the caller's thread; only the first load hops to IO. */
+private suspend fun <T> Lazy<T>.load(): T = if (isInitialized()) value else withContext(Dispatchers.IO) { value }
 
 class MapVectorRepository(private val context: Context) {
-    private val cacheMutex = Mutex()
-    private val ringCache = HashMap<String, List<PackedRing>>()
-    @Volatile
-    private var countryBoundsCache: List<CountryBoundEntry>? = null
-    @Volatile
-    private var countryPolygonsCache: List<CountryPolygonEntry>? = null
-    @Volatile
-    private var nonJapanEastAsiaCache: List<PackedRing>? = null
+    private fun bytes(name: String) = context.assets.open(name).use { it.readBytes() }
 
-    suspend fun getJapanCoastline(): List<PackedRing> = getRings("japan_coastline_highres.bin")
-    suspend fun getJapanPrefectures(): List<PackedRing> = getRings("japan_prefectures.bin")
-    suspend fun getJapanWaterbodies(): List<PackedRing> = getRings("japan_waterbodies.bin")
-    suspend fun getUsStates(): List<PackedRing> = getRings("us_states.bin")
-    suspend fun getWorldMapFine(): List<PackedRing> = getRings("world_map_fine.bin")
-    suspend fun getWorldMapCoarse(): List<PackedRing> = getRings("world_map_coarse.bin")
-
-    /**
-     * Neighboring non-Japan coastlines (Korea, Jeju, Taiwan, Sakhalin, Primorsky)
-     * so wide Japan maps like KIX -> OKA also show Busan / Jeju in the corner.
-     */
-    suspend fun getNeighboringWorldRingsForJapan(): List<PackedRing> =
-        nonJapanEastAsiaCache ?: computeNeighboringWorldRingsForJapan()
-
-    private suspend fun computeNeighboringWorldRingsForJapan(): List<PackedRing> = withContext(Dispatchers.Default) {
-        val jpCoast = getJapanCoastline()
-        val worldFine = getWorldMapFine()
-        val filtered = worldFine.filter { wr ->
-            if (wr.maxLon < 115f || wr.minLon > 158f || wr.maxLat < 18f || wr.minLat > 52f) {
-                false
-            } else {
-                // Keep ring only if a sample of its vertices are outside Japan's high-res coastline
-                val midIdx = (wr.pointCount / 2) * 2
-                val sampleLon = wr.lonLatPairs[midIdx].toDouble()
-                val sampleLat = wr.lonLatPairs[midIdx + 1].toDouble()
-                val firstLon = wr.lonLatPairs[0].toDouble()
-                val firstLat = wr.lonLatPairs[1].toDouble()
-                val inJp = jpCoast.any {
-                    it.containsPoint(sampleLon, sampleLat) ||
-                        it.isNearVertex(sampleLon, sampleLat, 0.08f) ||
-                        it.containsPoint(firstLon, firstLat) ||
-                        it.isNearVertex(firstLon, firstLat, 0.08f)
-                }
-                !inJp
-            }
-        }
-        nonJapanEastAsiaCache = filtered
-        filtered
+    private val rings = MapAsset.entries.associateWith { asset ->
+        lazy { decodeMapAsset(bytes(asset.file)).mapNotNull { it.second } }
     }
-
-    suspend fun preloadCoreMaps() = withContext(Dispatchers.IO) {
-        getJapanCoastline()
-        getJapanPrefectures()
-        getJapanWaterbodies()
-        getWorldMapFine()
-        getWorldMapCoarse()
-        getCountryBounds()
+    private val countryBounds = lazy {
+        Json { ignoreUnknownKeys = true }.decodeFromString<List<CountryBound>>(bytes("country_bounds.json").decodeToString())
     }
-
-    suspend fun getRings(assetName: String): List<PackedRing> {
-        // Cached lookups run once per route point; hopping to Dispatchers.IO for
-        // each one cost ~65 µs and dominated the map slice preparation.
-        synchronized(ringCache) { ringCache[assetName] }?.let { return it }
-        return loadRings(assetName)
-    }
-
-    private suspend fun loadRings(assetName: String): List<PackedRing> = withContext(Dispatchers.IO) {
-        cacheMutex.withLock {
-            synchronized(ringCache) { ringCache[assetName] }?.let { return@withLock it }
-            val loaded = parseRingArrayAsset(assetName)
-            synchronized(ringCache) { ringCache[assetName] = loaded }
-            loaded
+    private val countryPolygons = lazy {
+        decodeMapAsset(bytes("country_polygons.bin")).mapNotNull { (id, ring) ->
+            if (id.isNullOrEmpty() || ring == null) null else id to ring
         }
     }
 
-    suspend fun getCountryBounds(): List<CountryBoundEntry> =
-        countryBoundsCache ?: loadCountryBounds()
-
-    private suspend fun loadCountryBounds(): List<CountryBoundEntry> = withContext(Dispatchers.IO) {
-        cacheMutex.withLock {
-            countryBoundsCache?.let { return@withLock it }
-            val list = ArrayList<CountryBoundEntry>(256)
-            context.assets.open("country_bounds.json").bufferedReader().use { reader ->
-                JsonReader(reader).use { jr ->
-                    jr.beginArray()
-                    while (jr.hasNext()) {
-                        var id = ""
-                        var name = ""
-                        var minLat = 0.0
-                        var maxLat = 0.0
-                        var minLon = 0.0
-                        var maxLon = 0.0
-                        var area = 0.0
-                        jr.beginObject()
-                        while (jr.hasNext()) {
-                            when (jr.nextName()) {
-                                "id" -> id = jr.nextString()
-                                "name" -> name = jr.nextString()
-                                "minLat" -> minLat = jr.nextDouble()
-                                "maxLat" -> maxLat = jr.nextDouble()
-                                "minLon" -> minLon = jr.nextDouble()
-                                "maxLon" -> maxLon = jr.nextDouble()
-                                "area" -> area = jr.nextDouble()
-                                else -> jr.skipValue()
-                            }
-                        }
-                        jr.endObject()
-                        list.add(CountryBoundEntry(id, name, minLat, maxLat, minLon, maxLon, area))
-                    }
-                    jr.endArray()
-                }
-            }
-            countryBoundsCache = list
-            list
+    /** Non-Japan coastlines near Japan (Korea, Jeju, Taiwan, Sakhalin) so wide Japan maps show neighbours. */
+    private val japanNeighbours = lazy {
+        val coast = rings.getValue(MapAsset.JAPAN_COAST).value
+        rings.getValue(MapAsset.WORLD_FINE).value.filter { ring ->
+            val inBox = ring.maxLon >= 115f && ring.minLon <= 158f && ring.maxLat >= 18f && ring.minLat <= 52f
+            val mid = (ring.pointCount / 2) * 2
+            val samples = listOf(0, mid).map { Coord(ring.lonLatPairs[it].toDouble(), ring.lonLatPairs[it + 1].toDouble()) }
+            inBox && coast.none { jp -> samples.any { jp.covers(it, 0.08f) } }
         }
     }
 
-    suspend fun getCountryPolygons(): List<CountryPolygonEntry> =
-        countryPolygonsCache ?: loadCountryPolygons()
+    suspend fun rings(asset: MapAsset): List<PackedRing> = rings.getValue(asset).load()
 
-    private suspend fun loadCountryPolygons(): List<CountryPolygonEntry> = withContext(Dispatchers.IO) {
-        cacheMutex.withLock {
-            countryPolygonsCache?.let { return@withLock it }
-            val list = ArrayList<CountryPolygonEntry>(512)
-            for ((id, ring) in decodeMapAsset(context.assets.open("country_polygons.bin").use { it.readBytes() })) {
-                if (!id.isNullOrEmpty() && ring != null) list.add(CountryPolygonEntry(id, ring))
-            }
-            countryPolygonsCache = list
-            list
+    suspend fun japanNeighbours(): List<PackedRing> {
+        rings(MapAsset.JAPAN_COAST)
+        rings(MapAsset.WORLD_FINE)
+        return withContext(Dispatchers.Default) { japanNeighbours.value }
+    }
+
+    suspend fun preload() {
+        MapAsset.entries.forEach { rings(it) }
+        countryBounds.load()
+    }
+
+    /** Polygon interior or a ~4 km coastal buffer, so reclaimed runways (OKA, KIX) count as Japan. */
+    suspend fun isInJapan(p: Coord): Boolean =
+        p.lon in 122.5..154.0 && p.lat in 20.0..45.8 && rings(MapAsset.JAPAN_COAST).any { it.covers(p, 0.045f) }
+
+    suspend fun isInUs(p: Coord): Boolean =
+        p.lon in -126.0..-66.5 && p.lat in 24.0..49.8 && rings(MapAsset.US_STATES).any { it.covers(p, 0.045f) }
+
+    suspend fun prefectureAt(p: Coord): PackedRing? {
+        val prefectures = rings(MapAsset.JAPAN_PREFECTURES)
+        return prefectures.filter { it.containsPoint(p) }.maxByOrNull { it.area }
+            ?: prefectures.filter { it.isNearVertex(p, 0.05f) }.maxByOrNull { it.area }
+    }
+
+    suspend fun countryAt(p: Coord, isoHint: String = ""): CountryBound? {
+        val bounds = countryBounds.load()
+        if (isoHint.length == 2) bounds.firstOrNull { it.id.equals(isoHint, ignoreCase = true) }?.let { return it }
+        val ids = countryPolygons.load().filter { it.second.containsPoint(p) }.map { it.first }.toSet()
+        val candidates = if (ids.isNotEmpty()) {
+            bounds.filter { it.id in ids }
+        } else {
+            bounds.filter { p.lat in it.minLat..it.maxLat && p.lon in it.minLon..it.maxLon }
         }
-    }
-
-    /**
-     * Checks both polygon interior AND ~4km offshore coastal buffer so offshore reclaimed
-     * runways like Naha (OKA) and Kansai (KIX) reliably classify as Japan while excluding Korea!
-     */
-    suspend fun isPointInJapanOrCoastalBuffer(lon: Double, lat: Double): Boolean {
-        if (lon !in 122.5..154.0 || lat !in 20.0..45.8) return false
-        val coastline = getJapanCoastline()
-        if (coastline.any { it.containsPoint(lon, lat) }) return true
-        return coastline.any { it.isNearVertex(lon, lat, 0.045f) }
-    }
-
-    suspend fun isPointInUsStates(lon: Double, lat: Double): Boolean {
-        if (lon !in -126.0..-66.5 || lat !in 24.0..49.8) return false
-        val states = getUsStates()
-        return states.any { it.containsPoint(lon, lat) || it.isNearVertex(lon, lat, 0.045f) }
-    }
-
-    suspend fun findEnclosingJapanPrefectureRing(lon: Double, lat: Double): PackedRing? {
-        val prefs = getJapanPrefectures()
-        val exact = prefs.filter { it.containsPoint(lon, lat) }
-            .maxByOrNull { (it.maxLon - it.minLon) * (it.maxLat - it.minLat) }
-        if (exact != null) return exact
-        return prefs.filter { it.isNearVertex(lon, lat, 0.05f) }
-            .maxByOrNull { (it.maxLon - it.minLon) * (it.maxLat - it.minLat) }
-    }
-
-    suspend fun detectCountryBound(lon: Double, lat: Double, isoHint: String = ""): CountryBoundEntry? {
-        val bounds = getCountryBounds()
-        if (isoHint.length == 2) {
-            bounds.firstOrNull { it.id.equals(isoHint, ignoreCase = true) }?.let { return it }
-        }
-        val polygons = getCountryPolygons()
-        val matchedIds = polygons.filter { it.ring.containsPoint(lon, lat) }.map { it.id }.toSet()
-        if (matchedIds.isNotEmpty()) {
-            return bounds.filter { it.id in matchedIds }.minByOrNull { it.area }
-        }
-        return bounds.filter {
-            lat in it.minLat..it.maxLat && lon in it.minLon..it.maxLon
-        }.minByOrNull { it.area }
-    }
-
-    private fun parseRingArrayAsset(assetName: String): List<PackedRing> {
-        val bytes = context.assets.open(assetName).use { it.readBytes() }
-        return decodeMapAsset(bytes).mapNotNull { it.second }
+        return candidates.minByOrNull { it.area }
     }
 
     companion object {
-        /**
-         * Decodes the SKMP binary written by scripts/build-android-map-bin.py.
-         * Rings with fewer than two points decode to null, matching the old JSON reader.
-         */
+        /** Decodes the SKMP binary written by scripts/build-android-map-bin.py; rings under two points become null. */
         internal fun decodeMapAsset(bytes: ByteArray): List<Pair<String?, PackedRing?>> {
-            require(bytes.size >= 6 && bytes[0] == 'S'.code.toByte() && bytes[1] == 'K'.code.toByte() &&
-                bytes[2] == 'M'.code.toByte() && bytes[3] == 'P'.code.toByte()) { "not an SKMP map asset" }
+            require(bytes.size >= 6 && bytes.decodeToString(0, 4) == "SKMP") { "not an SKMP map asset" }
             require(bytes[4].toInt() == 1) { "unsupported SKMP version ${bytes[4]}" }
+            val reader = VarintReader(bytes, 6)
             val withIds = (bytes[5].toInt() and 1) != 0
-            var pos = 6
-            fun varint(): Long {
-                var result = 0L
-                var shift = 0
-                while (true) {
-                    val b = bytes[pos++].toInt()
-                    result = result or ((b and 0x7F).toLong() shl shift)
-                    if (b and 0x80 == 0) return result
-                    shift += 7
-                }
+            val scale = reader.varint().toDouble()
+            return List(reader.varint().toInt()) {
+                val id = if (withIds) reader.string() else null
+                id to readRing(reader, scale)
             }
-            fun zigzag(): Long {
-                val v = varint()
-                return (v ushr 1) xor -(v and 1)
-            }
-            val scale = varint().toDouble()
-            val ringCount = varint().toInt()
-            val out = ArrayList<Pair<String?, PackedRing?>>(ringCount)
-            repeat(ringCount) {
-                val id = if (withIds) {
-                    val length = varint().toInt()
-                    String(bytes, pos, length, Charsets.UTF_8).also { pos += length }
-                } else null
-                val count = varint().toInt()
-                val pairs = FloatArray(count * 2)
-                var x = 0L
-                var y = 0L
-                var minLon = Float.POSITIVE_INFINITY
-                var maxLon = Float.NEGATIVE_INFINITY
-                var minLat = Float.POSITIVE_INFINITY
-                var maxLat = Float.NEGATIVE_INFINITY
-                for (i in 0 until count) {
-                    x += zigzag()
-                    y += zigzag()
-                    // Same double -> float rounding as JsonReader.nextDouble().toFloat().
-                    val lon = (x / scale).toFloat()
-                    val lat = (y / scale).toFloat()
-                    pairs[i * 2] = lon
-                    pairs[i * 2 + 1] = lat
-                    if (lon < minLon) minLon = lon
-                    if (lon > maxLon) maxLon = lon
-                    if (lat < minLat) minLat = lat
-                    if (lat > maxLat) maxLat = lat
-                }
-                val ring = if (count < 2) null else {
-                    val size = pairs.size
-                    val isClosed = count >= 4 &&
-                        abs(pairs[0] - pairs[size - 2]) < 0.05f &&
-                        abs(pairs[1] - pairs[size - 1]) < 0.05f
-                    PackedRing(pairs, minLon, maxLon, minLat, maxLat, isClosed)
-                }
-                out.add(id to ring)
-            }
-            return out
         }
+
+        private fun readRing(reader: VarintReader, scale: Double): PackedRing? {
+            val count = reader.varint().toInt()
+            val pairs = FloatArray(count * 2)
+            val box = floatArrayOf(Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE)
+            var x = 0L
+            var y = 0L
+            for (i in 0 until count) {
+                x += reader.zigzag()
+                y += reader.zigzag()
+                // Same double -> float rounding as the former JSON reader.
+                val lon = (x / scale).toFloat()
+                val lat = (y / scale).toFloat()
+                pairs[i * 2] = lon
+                pairs[i * 2 + 1] = lat
+                box[0] = minOf(box[0], lon)
+                box[1] = maxOf(box[1], lon)
+                box[2] = minOf(box[2], lat)
+                box[3] = maxOf(box[3], lat)
+            }
+            if (count < 2) return null
+            val closed = count >= 4 && abs(pairs[0] - pairs[pairs.size - 2]) < 0.05f &&
+                abs(pairs[1] - pairs[pairs.size - 1]) < 0.05f
+            return PackedRing(pairs, box[0], box[1], box[2], box[3], closed)
+        }
+    }
+}
+
+private class VarintReader(private val bytes: ByteArray, private var pos: Int) {
+    fun varint(): Long {
+        var result = 0L
+        var shift = 0
+        while (true) {
+            val b = bytes[pos++].toInt()
+            result = result or ((b and 0x7F).toLong() shl shift)
+            if (b and 0x80 == 0) return result
+            shift += 7
+        }
+    }
+
+    fun zigzag(): Long = varint().let { (it ushr 1) xor -(it and 1) }
+
+    fun string(): String {
+        val length = varint().toInt()
+        return bytes.decodeToString(pos, pos + length).also { pos += length }
     }
 }
