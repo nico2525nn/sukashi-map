@@ -72,6 +72,10 @@ internal class MapView(
     fun x(lon: Double, lat: Double) = rect.centerX() + (proj.projectX(lon, lat) - center.first) * scale
     fun y(lat: Double) = rect.centerY() + (proj.projectY(lat) - center.second) * scale
     fun x(c: Coord) = x(c.lon, c.lat)
+    fun screenSize(ring: PackedRing) = max(
+        abs(x(ring.maxLon.toDouble(), ring.maxLat.toDouble()) - x(ring.minLon.toDouble(), ring.minLat.toDouble())),
+        abs(y(ring.maxLat.toDouble()) - y(ring.minLat.toDouble())),
+    )
     fun y(c: Coord) = y(c.lat)
 
     /** Antimeridian-aware frustum test; rings straddling 0° in wrapped space are split later instead. */
@@ -230,47 +234,47 @@ private fun drawOutlines(canvas: Canvas, view: MapView, slice: MapSlice, style: 
     val halo = if (ColorUtils.calculateLuminance(style.borderColor) < 0.5) Color.argb(140, 255, 255, 255) else Color.argb(140, 0, 0, 0)
     val layer = canvas.saveLayer(view.rect, null)
     canvas.clipRect(view.rect)
-
-    fun rings(rings: List<PackedRing>, width: Float, color: Int, withHalo: Boolean) {
-        val combined = Path()
-        val scratch = Path()
-        for (ring in rings) {
-            if (!view.isVisible(ring)) continue
-            val w = abs(view.x(ring.maxLon.toDouble(), ring.maxLat.toDouble()) - view.x(ring.minLon.toDouble(), ring.minLat.toDouble()))
-            val h = abs(view.y(ring.maxLat.toDouble()) - view.y(ring.minLat.toDouble()))
-            if (max(w, h) < 1.2f) continue
-            projectRing(ring, view, closePoly = false, out = scratch, minStep = 0.6f)
-            combined.addPath(scratch)
-        }
-        if (combined.isEmpty) return
-        if (withHalo) canvas.drawPath(combined, strokePaint(width * 1.65f, halo))
-        canvas.drawPath(combined, strokePaint(width, color))
-    }
-
     val japan = slice.japan
     if (japan == null) {
-        rings(slice.coastline, border, style.borderColor, withHalo = true)
+        strokeRings(canvas, view, slice.coastline, strokePaint(border, style.borderColor), halo)
     } else {
-        rings(japan.neighbours, border, style.borderColor, withHalo = true)
+        strokeRings(canvas, view, japan.neighbours, strokePaint(border, style.borderColor), halo)
         if (view.lonSpan >= 3.0) {
-            val prefWidth = max(0.7f, 0.0015f * boxW * zoomFactor)
-            rings(japan.prefectures, prefWidth, ColorUtils.setAlphaComponent(style.borderColor, 95), withHalo = false)
-            rings(slice.coastline, border, style.borderColor, withHalo = true)
+            val faint = strokePaint(max(0.7f, 0.0015f * boxW * zoomFactor), ColorUtils.setAlphaComponent(style.borderColor, 95))
+            strokeRings(canvas, view, japan.prefectures, faint, halo = null)
+            strokeRings(canvas, view, slice.coastline, strokePaint(border, style.borderColor), halo)
         } else {
-            rings(japan.prefectures, border, style.borderColor, withHalo = true)
+            strokeRings(canvas, view, japan.prefectures, strokePaint(border, style.borderColor), halo)
         }
-        val lakeHalo = strokePaint(border * 1.5f, halo)
-        val lakeShore = strokePaint(border * 0.9f, ColorUtils.setAlphaComponent(style.borderColor, 200))
-        val lake = Path()
-        for (ring in japan.water.filter(view::isVisible)) {
-            projectRing(ring, view, closePoly = true, out = lake)
-            if (lake.isEmpty) continue
-            canvas.drawPath(lake, clearPaint)
-            canvas.drawPath(lake, lakeHalo)
-            canvas.drawPath(lake, lakeShore)
-        }
+        drawLakes(canvas, view, japan.water, strokePaint(border * 1.5f, halo), strokePaint(border * 0.9f, ColorUtils.setAlphaComponent(style.borderColor, 200)))
     }
     canvas.restoreToCount(layer)
+}
+
+/** Strokes visible rings larger than ~1 px as one path, under an optional contrast halo 1.65× wider. */
+private fun strokeRings(canvas: Canvas, view: MapView, rings: List<PackedRing>, paint: Paint, halo: Int?) {
+    val combined = Path()
+    val scratch = Path()
+    rings.filter { view.isVisible(it) && view.screenSize(it) >= 1.2f }.forEach {
+        projectRing(it, view, closePoly = false, out = scratch, minStep = 0.6f)
+        combined.addPath(scratch)
+    }
+    if (combined.isEmpty) return
+    halo?.let { canvas.drawPath(combined, strokePaint(paint.strokeWidth * 1.65f, it)) }
+    canvas.drawPath(combined, paint)
+}
+
+/** Lakes are punched out of the land layer, then outlined. */
+private fun drawLakes(canvas: Canvas, view: MapView, lakes: List<PackedRing>, halo: Paint, shore: Paint) {
+    val lake = Path()
+    lakes.filter(view::isVisible).forEach {
+        projectRing(it, view, closePoly = true, out = lake)
+        if (!lake.isEmpty) {
+            canvas.drawPath(lake, clearPaint)
+            canvas.drawPath(lake, halo)
+            canvas.drawPath(lake, shore)
+        }
+    }
 }
 
 /**

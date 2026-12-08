@@ -288,7 +288,13 @@ private fun flightRows(kit: TextKit, leg: Flight, t: Float, s: Float): List<Row>
     val face = kit.safe(dep + arr)
     val codes = when {
         dep.isNotEmpty() && arr.isNotEmpty() -> Row(
-            listOf(kit.text(dep, 52f, t, face = face), Span.Gap(15f * t), Span.Plane(42f * t, 42f * t, kit.overlay.textColor), Span.Gap(15f * t), kit.text(arr, 52f, t, face = face)),
+            listOf(
+                kit.text(dep, 52f, t, face = face),
+                Span.Gap(15f * t),
+                Span.Plane(42f * t, 42f * t, kit.overlay.textColor),
+                Span.Gap(15f * t),
+                kit.text(arr, 52f, t, face = face),
+            ),
             62f * t,
         )
         dep.isNotEmpty() || arr.isNotEmpty() -> Row(listOf(kit.text(dep.ifEmpty { arr }, 52f, t)), 62f * t)

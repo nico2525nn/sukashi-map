@@ -125,21 +125,7 @@ class RailwayRepository(private val context: Context) {
         if (start == null || end == null) return@io RailRoute(emptyList(), emptyList())
         val depStations = stationLines(train.from, start)
         val arrStations = stationLines(train.to, end)
-        // Keyed by company::line so "本線" / "空港線" of different operators never merge.
-        val shared = depStations.map { it.lineKey }.toSet() intersect arrStations.map { it.lineKey }.toSet()
-        val corridor = SHINKANSEN_CORRIDORS.firstOrNull { c -> depStations.any { it.line in c } && arrStations.any { it.line in c } }
-        val direct = when {
-            shared.isNotEmpty() -> {
-                val preferred = shared.firstOrNull { it == "${train.company}::${train.line.trim()}" }
-                    ?: shared.firstOrNull { it.endsWith("::${train.line.trim()}") } ?: shared.first()
-                val (company, line) = preferred.split("::", limit = 2)
-                RailRoute(track(setOf(preferred), emptySet(), start, end), emptyList(), RailLine(company, line))
-            }
-            corridor != null -> depStations.first { it.line in corridor }.let {
-                RailRoute(track(emptySet(), corridor, start, end), emptyList(), RailLine(it.company, it.line))
-            }
-            else -> null
-        }
+        val direct = directRoute(train, depStations, arrStations, start, end)
         if (direct != null && direct.track.isNotEmpty()) return@io direct
 
         val transfer = transferLines(
@@ -157,6 +143,20 @@ class RailwayRepository(private val context: Context) {
         RailRoute(widened, transfer.second, direct?.detected)
     }
 
+    /** One shared line (keyed by company::line so other operators' "本線" never merge) or one Shinkansen corridor. */
+    private fun SQLiteDatabase.directRoute(train: Train, dep: List<StationRecord>, arr: List<StationRecord>, start: Coord, end: Coord): RailRoute? {
+        val shared = dep.map { it.lineKey }.toSet() intersect arr.map { it.lineKey }.toSet()
+        if (shared.isNotEmpty()) {
+            val preferred = shared.firstOrNull { it == "${train.company}::${train.line.trim()}" }
+                ?: shared.firstOrNull { it.endsWith("::${train.line.trim()}") } ?: shared.first()
+            val (company, line) = preferred.split("::", limit = 2)
+            return RailRoute(track(setOf(preferred), emptySet(), start, end), emptyList(), RailLine(company, line))
+        }
+        val corridor = SHINKANSEN_CORRIDORS.firstOrNull { c -> dep.any { it.line in c } && arr.any { it.line in c } } ?: return null
+        val first = dep.first { it.line in corridor }
+        return RailRoute(track(emptySet(), corridor, start, end), emptyList(), RailLine(first.company, first.line))
+    }
+
     private fun SQLiteDatabase.stationLines(place: Place, near: Coord): List<StationRecord> {
         if (place.code.isNotBlank()) {
             rows("SELECT $STATION_COLUMNS FROM stations WHERE group_code = ?", listOf(place.code)) { it.toStation() }
@@ -169,9 +169,16 @@ class RailwayRepository(private val context: Context) {
         ) { it.toStation() }
     }
 
-    /** BFS over line changes: (shortest path's line keys, every line key within one extra transfer). */
+    /** Line changes from [startGroup]: (shortest path's line keys, every line key within one extra transfer). */
     private fun transferLines(startGroup: String, endGroup: String): Pair<List<String>, List<String>> {
         if (startGroup.isBlank() || endGroup.isBlank() || startGroup == endGroup) return emptyList<String>() to emptyList()
+        val paths = transferPaths(startGroup, endGroup)
+        val shortest = paths.minByOrNull { it.size } ?: return emptyList<String>() to emptyList()
+        return shortest to paths.filter { it.size <= shortest.size + 1 }.flatten().distinct().take(12)
+    }
+
+    /** BFS over (station group, lines used); keeps every path at most one transfer longer than the best. */
+    private fun transferPaths(startGroup: String, endGroup: String): List<List<String>> {
         val (groupToLines, lineToGroups) = graph.value
         val queue = ArrayDeque(listOf(startGroup to emptyList<String>()))
         val bestDepth = hashMapOf(startGroup to 0)
@@ -180,13 +187,12 @@ class RailwayRepository(private val context: Context) {
         while (queue.isNotEmpty()) {
             val (group, used) = queue.removeFirst()
             if (used.size > minHops || used.size >= 5) continue
-            for (lineKey in groupToLines[group].orEmpty() - used.toSet()) {
-                val next = used + lineKey
-                val groups = lineToGroups[lineKey].orEmpty()
+            for (next in (groupToLines[group].orEmpty() - used.toSet()).map { used + it }) {
+                val groups = lineToGroups[next.last()].orEmpty()
                 if (endGroup in groups) {
                     minHops = minOf(minHops, next.size)
                     if (next.size <= minHops + 1) paths += next
-                } else if (next.size < 4 && next.size < minHops) {
+                } else if (next.size < minOf(4, minHops)) {
                     groups.filter { (bestDepth[it] ?: Int.MAX_VALUE) >= next.size }.forEach {
                         bestDepth[it] = next.size
                         queue.add(it to next)
@@ -194,8 +200,7 @@ class RailwayRepository(private val context: Context) {
                 }
             }
         }
-        val shortest = paths.minByOrNull { it.size } ?: return emptyList<String>() to emptyList()
-        return shortest to paths.filter { it.size <= shortest.size + 1 }.flatten().distinct().take(12)
+        return paths
     }
 
     /** Dijkstra over the line geometry, split at the stations and bridged across small gaps. */
@@ -315,33 +320,38 @@ private class TrackGraph(segments: List<List<Coord>>) {
         }
     }
 
+    private fun nearest(c: Coord): Long? = nodes.minByOrNull { (_, n) -> hypot(n.lon - c.lon, n.lat - c.lat) }?.key
+
     fun shortestPath(start: Coord, end: Coord): List<Coord>? {
-        val from = nodes.minByOrNull { (_, c) -> hypot(c.lon - start.lon, c.lat - start.lat) }?.key ?: return null
-        val to = nodes.minByOrNull { (_, c) -> hypot(c.lon - end.lon, c.lat - end.lat) }?.key ?: return null
+        val from = nearest(start) ?: return null
+        val to = nearest(end) ?: return null
         if (from == to) return listOf(start, end)
-        val dist = hashMapOf(from to 0.0)
-        val prev = HashMap<Long, Pair<Long, List<Coord>>>()
-        val queue = PriorityQueue<Pair<Long, Double>>(compareBy { it.second }).apply { add(from to 0.0) }
-        while (queue.isNotEmpty()) {
-            val (u, d) = queue.poll() ?: break
-            if (u == to) break
-            if (d > (dist[u] ?: Double.MAX_VALUE)) continue
-            for (edge in adj[u].orEmpty()) {
-                val nd = d + edge.weight
-                if (nd < (dist[edge.to] ?: Double.MAX_VALUE)) {
-                    dist[edge.to] = nd
-                    prev[edge.to] = u to edge.coords
-                    queue.add(edge.to to nd)
-                }
-            }
-        }
+        val prev = dijkstra(from, to)
         val chain = generateSequence(prev[to]) { prev[it.first] }.toList()
-        if (chain.isEmpty()) return null
         val stitched = ArrayList<Coord>(256)
         for (pt in chain.asReversed().flatMap { it.second }) {
             val last = stitched.lastOrNull()
             if (last == null || hypot(last.lon - pt.lon, last.lat - pt.lat) > 1e-5) stitched.add(pt)
         }
         return stitched.takeIf { it.size >= 2 }
+    }
+
+    /** Predecessor (node, edge geometry) of every node settled before [to]. */
+    private fun dijkstra(from: Long, to: Long): Map<Long, Pair<Long, List<Coord>>> {
+        val dist = hashMapOf(from to 0.0)
+        val prev = HashMap<Long, Pair<Long, List<Coord>>>()
+        val queue = PriorityQueue<Pair<Long, Double>>(compareBy { it.second }).apply { add(from to 0.0) }
+        while (queue.isNotEmpty() && queue.peek()?.first != to) {
+            val (u, d) = queue.remove()
+            if (d > (dist[u] ?: Double.MAX_VALUE)) continue
+            for (edge in adj[u].orEmpty()) {
+                val nd = d + edge.weight
+                if (nd >= (dist[edge.to] ?: Double.MAX_VALUE)) continue
+                dist[edge.to] = nd
+                prev[edge.to] = u to edge.coords
+                queue.add(edge.to to nd)
+            }
+        }
+        return prev
     }
 }

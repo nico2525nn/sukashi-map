@@ -30,7 +30,7 @@ import jp.nico2525.sukashimap.ui.editor.EditorScreen
 private enum class Screen { EDITOR, CAMERA }
 
 @Composable
-fun SukashiMapApp(vm: SukashiViewModel, sharedUri: Uri?, onSharedConsumed: () -> Unit) {
+fun SukashiMapApp(vm: SukashiViewModel, sharedUri: Uri?, onShareConsume: () -> Unit) {
     var screen by rememberSaveable { mutableStateOf(Screen.EDITOR) }
     val snackbar = remember { SnackbarHostState() }
     val prefs by vm.prefsState.collectAsState()
@@ -39,7 +39,7 @@ fun SukashiMapApp(vm: SukashiViewModel, sharedUri: Uri?, onSharedConsumed: () ->
 
     fun open(uri: Uri) {
         vm.openMedia(uri) { screen = Screen.EDITOR }
-        onSharedConsumed()
+        onShareConsume()
     }
     val mediaLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) vm.message("写真の位置情報が許可されていないため、撮影地は手動で設定できます")
@@ -74,7 +74,7 @@ fun SukashiMapApp(vm: SukashiViewModel, sharedUri: Uri?, onSharedConsumed: () ->
     AnimatedContent(targetState = screen, label = "screen") { target ->
         when (target) {
             Screen.EDITOR -> EditorScreen(vm, snackbar, onOpenCamera = { screen = Screen.CAMERA })
-            Screen.CAMERA -> CameraOverlayScreen(vm, onCaptured = { screen = Screen.EDITOR }, onBack = { screen = Screen.EDITOR })
+            Screen.CAMERA -> CameraOverlayScreen(vm, onCapture = { screen = Screen.EDITOR }, onBack = { screen = Screen.EDITOR })
         }
     }
 }

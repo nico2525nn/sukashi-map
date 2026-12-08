@@ -79,8 +79,8 @@ import java.util.Locale
 fun AppSheet(
     title: String,
     onDismiss: () -> Unit,
-    action: Pair<String, () -> Unit>? = null,
     modifier: Modifier = Modifier,
+    action: Pair<String, () -> Unit>? = null,
     scrim: Color? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -169,13 +169,14 @@ fun LabeledSlider(
     range: ClosedFloatingPointRange<Float>,
     onChange: (Float) -> Unit,
     valueText: (Float) -> String = { String.format(Locale.US, "%.0f%%", it * 100f) },
-    onFinished: (() -> Unit)? = null,
 ) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = MaterialTheme.typography.bodyMedium)
-        Text(valueText(value), style = MaterialTheme.typography.labelLargeEmphasized)
+    Column {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, style = MaterialTheme.typography.bodyMedium)
+            Text(valueText(value), style = MaterialTheme.typography.labelLargeEmphasized)
+        }
+        Slider(value = value.coerceIn(range), onValueChange = onChange, valueRange = range)
     }
-    Slider(value = value.coerceIn(range), onValueChange = onChange, valueRange = range, onValueChangeFinished = onFinished)
 }
 
 @Composable
@@ -231,27 +232,37 @@ private fun hex(argb: Int) = String.format(Locale.US, "#%06X", 0xFFFFFF and argb
 @Composable
 fun ColorSwatchRow(label: String, selected: Int, onSelect: (Int) -> Unit, eyedropperSource: Bitmap? = null) {
     var dialog by remember { mutableStateOf<ColorDialog?>(null) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = MaterialTheme.typography.bodyMediumEmphasized)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (eyedropperSource != null) {
-                AssistChip(onClick = { dialog = ColorDialog.EYEDROPPER }, label = { Text("スポイト") }, leadingIcon = { Icon(Icons.Rounded.Colorize, null, Modifier.size(16.dp)) })
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, style = MaterialTheme.typography.bodyMediumEmphasized)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (eyedropperSource != null) {
+                    AssistChip(
+                        onClick = { dialog = ColorDialog.EYEDROPPER },
+                        label = { Text("スポイト") },
+                        leadingIcon = { Icon(Icons.Rounded.Colorize, null, Modifier.size(16.dp)) },
+                    )
+                }
+                AssistChip(
+                    onClick = { dialog = ColorDialog.CUSTOM },
+                    label = { Text("カスタム") },
+                    leadingIcon = { Icon(Icons.Rounded.Palette, null, Modifier.size(16.dp)) },
+                )
             }
-            AssistChip(onClick = { dialog = ColorDialog.CUSTOM }, label = { Text("カスタム") }, leadingIcon = { Icon(Icons.Rounded.Palette, null, Modifier.size(16.dp)) })
         }
-    }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        val swatches = if (selected in COLOR_SWATCHES) COLOR_SWATCHES else COLOR_SWATCHES + selected
-        swatches.forEach { argb -> Swatch(argb, argb == selected, onClick = { onSelect(argb) }, description = hex(argb)) }
-    }
-    val pick = { argb: Int ->
-        onSelect(argb)
-        dialog = null
-    }
-    when (dialog) {
-        ColorDialog.CUSTOM -> CustomColorDialog(selected, onDismiss = { dialog = null }, onPick = pick)
-        ColorDialog.EYEDROPPER -> eyedropperSource?.let { EyedropperDialog(it, onDismiss = { dialog = null }, onPick = pick) }
-        null -> Unit
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val swatches = if (selected in COLOR_SWATCHES) COLOR_SWATCHES else COLOR_SWATCHES + selected
+            swatches.forEach { argb -> Swatch(argb, argb == selected, onClick = { onSelect(argb) }, description = hex(argb)) }
+        }
+        val pick = { argb: Int ->
+            onSelect(argb)
+            dialog = null
+        }
+        when (dialog) {
+            ColorDialog.CUSTOM -> CustomColorDialog(selected, onDismiss = { dialog = null }, onPick = pick)
+            ColorDialog.EYEDROPPER -> eyedropperSource?.let { EyedropperDialog(it, onDismiss = { dialog = null }, onPick = pick) }
+            null -> Unit
+        }
     }
 }
 

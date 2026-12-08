@@ -85,118 +85,110 @@ import jp.nico2525.sukashimap.ui.Media
 import jp.nico2525.sukashimap.ui.SukashiViewModel
 import jp.nico2525.sukashimap.ui.settings.SettingsSheet
 
-enum class Sheet { INFO, STYLE, CROP, SETTINGS }
-
-/** Info and style sheets, shared by the editor and the camera. */
-@Composable
-fun OverlaySheets(vm: SukashiViewModel, state: EditorState, prefs: UserPrefs, sheet: Sheet?, onClose: () -> Unit, styleMaxHeight: Dp = 460.dp, onStyleHeight: (Dp) -> Unit = {}) {
-    when (sheet) {
-        Sheet.INFO -> InfoSheet(vm, state, prefs.history, onClose)
-        Sheet.STYLE -> StyleSheet(
-            style = state.style,
-            presets = prefs.presets,
-            eyedropperSource = (state.media as? Media.Photo)?.thumb,
-            showRouteColor = state.info.leg !is Spot,
-            onChange = { style -> vm.updateStyle { style } },
-            onReset = vm::resetLayout,
-            onSavePreset = vm::savePreset,
-            onDeletePreset = vm::deletePreset,
-            onDismiss = onClose,
-            maxHeight = styleMaxHeight,
-            onHeight = onStyleHeight,
-        )
-        Sheet.CROP -> CropSheet((state.media as? Media.Photo)?.thumb, state.crop, onClose) {
-            vm.applyCrop(it)
-            onClose()
-        }
-        Sheet.SETTINGS -> SettingsSheet(vm, prefs, onClose)
-        null -> Unit
-    }
-}
-
 @Composable
 fun EditorScreen(vm: SukashiViewModel, snackbar: SnackbarHostState, onOpenCamera: () -> Unit) {
-    val context = LocalContext.current
     val state by vm.state.collectAsState()
     val prefs by vm.prefsState.collectAsState()
     var sheet by remember { mutableStateOf<Sheet?>(null) }
     var styleHeight by remember { mutableStateOf(0.dp) }
     val screenHeight = LocalConfiguration.current.screenHeightDp
     val styleMax = (screenHeight * if (screenHeight < 480) 0.45f else 0.5f).dp
-
-    val picker = rememberLauncherForActivityResult(PickVisualMedia()) { uri -> uri?.let { vm.openMedia(it) } }
-    // The SDK-ext photo picker can keep EXIF GPS when asked; API 29-32 needs ACCESS_MEDIA_LOCATION instead.
-    val launchPicker = {
-        picker.launch(PickVisualMediaRequest.Builder().setMediaType(PickVisualMedia.ImageAndVideo).setLocationMetadataAccessRequested(true).build())
-    }
-    var askedMediaLocation by rememberSaveable { mutableStateOf(false) }
-    val mediaLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (!granted) vm.message("写真の位置情報が許可されていないため、撮影地は手動で設定できます")
-        launchPicker()
-    }
-    val pickMedia = {
-        val legacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
-        if (legacy && !askedMediaLocation) {
-            askedMediaLocation = true
-            mediaLocation.launch(Manifest.permission.ACCESS_MEDIA_LOCATION)
-        } else {
-            launchPicker()
-        }
-    }
-
+    val pickMedia = rememberMediaPicker(vm)
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
         snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            CenterAlignedTopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                navigationIcon = { if (state.media != null) BarButton(Icons.Rounded.PhotoLibrary, "別の写真・動画を選択", pickMedia) },
-                title = { Text("Sukashi Map", style = MaterialTheme.typography.titleLargeEmphasized) },
-                actions = {
-                    if (state.media != null) {
-                        BarButton(Icons.Rounded.PhotoCamera, "カメラ", onOpenCamera)
-                        if (state.style.hasCustomLayout) BarButton(Icons.Rounded.RestartAlt, "位置・サイズをリセット", vm::resetLayout)
-                    }
-                    BarButton(Icons.Rounded.Settings, "設定") { sheet = Sheet.SETTINGS }
-                },
-            )
-        },
+        topBar = { EditorTopBar(vm, state, pickMedia, onOpenCamera, onSettings = { sheet = Sheet.SETTINGS }) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             if (state.media == null) {
                 EmptyState(pickMedia, onOpenCamera, Modifier.align(Alignment.Center))
             } else {
-                val inset by animateDpAsState(if (sheet == Sheet.STYLE) (if (styleHeight > 0.dp) styleHeight else styleMax) + 24.dp else 96.dp, label = "stageInset")
+                val inset by animateDpAsState(
+                    if (sheet == Sheet.STYLE) (if (styleHeight > 0.dp) styleHeight else styleMax) + 24.dp else 96.dp,
+                    label = "stageInset",
+                )
                 Column(Modifier.fillMaxSize().padding(bottom = inset), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        AssistChip(
-                            onClick = { sheet = Sheet.INFO },
-                            leadingIcon = { Icon(modeIcon(state.info.mode), null, Modifier.size(18.dp)) },
-                            label = { Text(state.info.leg.summary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        )
-                        if (state.routing) {
-                            Spacer(Modifier.width(8.dp))
-                            LoadingIndicator(Modifier.size(22.dp))
-                        }
-                    }
+                    RouteChip(state, onClick = { sheet = Sheet.INFO })
                     OverlayStage(vm, state, Modifier.weight(1f).fillMaxWidth())
                 }
                 Toolbar(vm, isVideo = state.media is Media.Video, onSheet = { sheet = it }, modifier = Modifier.align(Alignment.BottomCenter))
             }
-            state.busy?.let { busy ->
-                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
-                    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                        Column(Modifier.padding(horizontal = 32.dp, vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            ContainedLoadingIndicator()
-                            Text(busy.message, style = MaterialTheme.typography.bodyMediumEmphasized)
-                        }
-                    }
-                }
-            }
+            state.busy?.let { BusyOverlay(it.message) }
         }
     }
     OverlaySheets(vm, state, prefs, sheet, onClose = { sheet = null }, styleMax) { styleHeight = it }
+}
+
+/** Photo picker that keeps EXIF GPS: the SDK-ext picker flag, or ACCESS_MEDIA_LOCATION on API 29-32. */
+@Composable
+private fun rememberMediaPicker(vm: SukashiViewModel): () -> Unit {
+    val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(PickVisualMedia()) { uri -> uri?.let { vm.openMedia(it) } }
+    val launch = {
+        picker.launch(PickVisualMediaRequest.Builder().setMediaType(PickVisualMedia.ImageAndVideo).setLocationMetadataAccessRequested(true).build())
+    }
+    var asked by rememberSaveable { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) vm.message("写真の位置情報が許可されていないため、撮影地は手動で設定できます")
+        launch()
+    }
+    return {
+        val legacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
+        if (legacy && !asked) {
+            asked = true
+            permission.launch(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        } else {
+            launch()
+        }
+    }
+}
+
+@Composable
+private fun EditorTopBar(vm: SukashiViewModel, state: EditorState, onPick: () -> Unit, onCamera: () -> Unit, onSettings: () -> Unit) {
+    CenterAlignedTopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+        navigationIcon = { if (state.media != null) BarButton(Icons.Rounded.PhotoLibrary, "別の写真・動画を選択", onPick) },
+        title = { Text("Sukashi Map", style = MaterialTheme.typography.titleLargeEmphasized) },
+        actions = {
+            if (state.media != null) {
+                BarButton(Icons.Rounded.PhotoCamera, "カメラ", onCamera)
+                if (state.style.hasCustomLayout) BarButton(Icons.Rounded.RestartAlt, "位置・サイズをリセット", vm::resetLayout)
+            }
+            BarButton(Icons.Rounded.Settings, "設定", onSettings)
+        },
+    )
+}
+
+@Composable
+private fun RouteChip(state: EditorState, onClick: () -> Unit) {
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        AssistChip(
+            onClick = onClick,
+            leadingIcon = { Icon(modeIcon(state.info.mode), null, Modifier.size(18.dp)) },
+            label = { Text(state.info.leg.summary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        )
+        if (state.routing) {
+            Spacer(Modifier.width(8.dp))
+            LoadingIndicator(Modifier.size(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun BusyOverlay(message: String) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
+        Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Column(
+                Modifier.padding(horizontal = 32.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                ContainedLoadingIndicator()
+                Text(message, style = MaterialTheme.typography.bodyMediumEmphasized)
+            }
+        }
+    }
 }
 
 @Composable
@@ -204,7 +196,7 @@ private fun BarButton(icon: ImageVector, description: String, onClick: () -> Uni
     IconButton(onClick = onClick, shapes = IconButtonDefaults.shapes()) { Icon(icon, description) }
 
 @Composable
-private fun Toolbar(vm: SukashiViewModel, isVideo: Boolean, onSheet: (Sheet) -> Unit, modifier: Modifier) {
+private fun Toolbar(vm: SukashiViewModel, isVideo: Boolean, onSheet: (Sheet) -> Unit, modifier: Modifier = Modifier) {
     var menu by remember { mutableStateOf(false) }
     Box(modifier.navigationBarsPadding().padding(bottom = 16.dp)) {
         HorizontalFloatingToolbar(
@@ -245,10 +237,19 @@ private fun Toolbar(vm: SukashiViewModel, isVideo: Boolean, onSheet: (Sheet) -> 
 }
 
 @Composable
-private fun EmptyState(onPick: () -> Unit, onCamera: () -> Unit, modifier: Modifier) {
-    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.padding(horizontal = 24.dp).widthIn(max = 380.dp).fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 28.dp, vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Box(Modifier.size(64.dp).clip(MaterialShapes.SoftBurst.toShape()).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+private fun EmptyState(onPick: () -> Unit, onCamera: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.padding(horizontal = 24.dp).widthIn(max = 380.dp).fillMaxWidth(),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 28.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            val badge = Modifier.size(64.dp).clip(MaterialShapes.SoftBurst.toShape()).background(MaterialTheme.colorScheme.primaryContainer)
+            Box(badge, contentAlignment = Alignment.Center) {
                 Icon(Icons.Rounded.Map, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(30.dp))
             }
             Text("写真や動画を選択", style = MaterialTheme.typography.headlineSmallEmphasized)

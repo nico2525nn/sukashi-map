@@ -1,0 +1,50 @@
+# Strict structure, relaxed only where Compose/Canvas code is idiomatically dense.
+# Applied on top of detekt's default config (buildUponDefaultConfig = true).
+complexity:
+  CyclomaticComplexMethod:
+    allowedComplexity: 12
+    ignoreSimpleWhenEntries: true
+  LongMethod:
+    allowedLines: 60
+  LongParameterList:
+    allowedFunctionParameters: 7
+    allowedConstructorParameters: 8
+    ignoreDefaultParameters: true
+  NestedBlockDepth:
+    allowedDepth: 4
+  ComplexCondition:
+    allowedConditions: 3
+  TooManyFunctions:
+    allowedFunctionsPerFile: 20
+    allowedFunctionsPerClass: 15
+    allowedFunctionsPerObject: 15
+    ignorePrivate: true
+
+potential-bugs:
+  UnsafeCallOnNullableType:
+    active: true
+
+style:
+  MagicNumber:
+    active: false
+  MaxLineLength:
+    maxLineLength: 160
+  ReturnCount:
+    max: 3
+    excludeGuardClauses: true
+  ForbiddenComment:
+    active: true
+
+naming:
+  FunctionNaming:
+    ignoreAnnotated: ['Composable']
+
+Compose:
+  ModifierMissing:
+    active: false
+  # One app-scoped ViewModel owns the repositories; sheets read them directly instead of
+  # re-declaring a dozen forwarding lambdas per screen.
+  ViewModelForwarding:
+    active: false
+  LambdaParameterInRestartableEffect:
+    active: false

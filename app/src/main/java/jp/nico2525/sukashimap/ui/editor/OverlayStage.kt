@@ -1,5 +1,6 @@
 package jp.nico2525.sukashimap.ui.editor
 
+import android.graphics.RectF
 import android.view.ViewGroup
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -50,6 +51,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -85,7 +87,8 @@ private sealed interface Drag {
 
     data class Move(override val target: Target, val startCenter: Offset) : Drag
     data class Resize(override val target: Target, val center: Offset, val startDistance: Float, val startScale: Float) : Drag
-    data object Pinch : Drag {
+    /** Two fingers over the map zoom and pan its contents; the box size converts pan to map fractions. */
+    data class Pinch(val width: Float, val height: Float) : Drag {
         override val target = Target.MAP
     }
 }
@@ -153,7 +156,18 @@ private fun OverlayCanvas(vm: SukashiViewModel, state: EditorState) {
         val style = live ?: state.style
         if (state.media is Media.Video && state.crop.margin > 0f) drawMatte(state.crop.frameColorArgb, state.crop.margin)
         drawIntoCanvas { canvas ->
-            val result = OverlayRenderer.render(context, canvas.nativeCanvas, size.width, size.height, state.info, style, state.slice, cache, token, drag != null)
+            val result = OverlayRenderer.render(
+                context,
+                canvas.nativeCanvas,
+                size.width,
+                size.height,
+                state.info,
+                style,
+                state.slice,
+                cache,
+                token,
+                drag != null,
+            )
             layout.value = result
             drag?.let { active -> result.bounds(active.target)?.let { highlight(it.left, it.top, it.right, it.bottom, accent) } }
         }
@@ -191,45 +205,51 @@ private suspend fun PointerInputScope.overlayGestures(
     var gesture = layout()?.let { hit(it, down, start, 32.dp.toPx()) }
     onDrag(gesture)
     var style = start
-    var moved = Offset.Zero
     do {
         val event = awaitPointerEvent()
-        val pressed = event.changes.count { it.pressed }
-        val map = layout()?.map
-        val pinching = pressed >= 2 && map != null &&
-            (gesture is Drag.Pinch || gesture?.target == Target.MAP || map.contains(event.calculateCentroid().x, event.calculateCentroid().y))
-        val active = gesture
-        when {
-            pinching && map != null -> {
-                if (active !is Drag.Pinch) onDrag(Drag.Pinch.also { gesture = it })
-                val pan = event.calculatePan()
-                style = style.copy(
-                    zoom = (style.zoom * event.calculateZoom()).coerceIn(MIN_ZOOM, MAX_ZOOM),
-                    pan = NormOffset((style.pan.x + pan.x / map.width()).coerceIn(-1.5f, 1.5f), (style.pan.y + pan.y / map.height()).coerceIn(-1.5f, 1.5f)),
-                )
-            }
-            pressed == 1 && active is Drag.Move -> {
-                moved += event.calculatePan()
-                val free = NormOffset(
-                    (active.startCenter.x + moved.x / size.width).coerceIn(0.06f, 0.94f),
-                    (active.startCenter.y + moved.y / size.height).coerceIn(0.06f, 0.94f),
-                )
-                style = style.with(active.target, style.placement(active.target).copy(free = free))
-            }
-            pressed == 1 && active is Drag.Resize -> {
-                val p = event.changes.first().position
-                val ratio = (hypot(p.x - active.center.x, p.y - active.center.y) / active.startDistance).coerceIn(0.4f, 2.8f)
-                style = style.with(active.target, style.placement(active.target).copy(scale = (active.startScale * ratio).coerceIn(MIN_SCALE, MAX_SCALE)))
-            }
-            else -> Unit
-        }
-        if (style != start) {
+        val next = nextGesture(gesture, event, layout()?.map)
+        if (next != gesture) onDrag(next.also { gesture = it })
+        val updated = next?.let { style.apply(it, event, down, Size(size.width.toFloat(), size.height.toFloat())) } ?: style
+        if (updated != style) {
+            style = updated
             onStyle(style)
             event.changes.forEach { if (it.positionChanged()) it.consume() }
         }
     } while (event.changes.any { it.pressed })
     onDrag(null)
     if (style != start) onCommit(style)
+}
+
+/** A second finger over the map (or on a map gesture) turns the gesture into a pinch. */
+private fun nextGesture(current: Drag?, event: PointerEvent, map: RectF?): Drag? {
+    if (map == null || event.changes.count { it.pressed } < 2) return current
+    val centroid = event.calculateCentroid()
+    val overMap = current is Drag.Pinch || current?.target == Target.MAP || map.contains(centroid.x, centroid.y)
+    return if (overMap) current as? Drag.Pinch ?: Drag.Pinch(map.width(), map.height()) else current
+}
+
+private fun OverlayStyle.apply(drag: Drag, event: PointerEvent, down: Offset, canvas: Size): OverlayStyle {
+    val pressed = event.changes.count { it.pressed }
+    val p = event.changes.first().position
+    return when (drag) {
+        is Drag.Pinch -> if (pressed < 2) this else event.calculatePan().let { pan ->
+            copy(
+                zoom = (zoom * event.calculateZoom()).coerceIn(MIN_ZOOM, MAX_ZOOM),
+                pan = NormOffset((this.pan.x + pan.x / drag.width).coerceIn(-1.5f, 1.5f), (this.pan.y + pan.y / drag.height).coerceIn(-1.5f, 1.5f)),
+            )
+        }
+        is Drag.Move -> if (pressed != 1) this else {
+            val free = NormOffset(
+                (drag.startCenter.x + (p.x - down.x) / canvas.width).coerceIn(0.06f, 0.94f),
+                (drag.startCenter.y + (p.y - down.y) / canvas.height).coerceIn(0.06f, 0.94f),
+            )
+            with(drag.target, placement(drag.target).copy(free = free))
+        }
+        is Drag.Resize -> if (pressed != 1) this else {
+            val ratio = (hypot(p.x - drag.center.x, p.y - drag.center.y) / drag.startDistance).coerceIn(0.4f, 2.8f)
+            with(drag.target, placement(drag.target).copy(scale = (drag.startScale * ratio).coerceIn(MIN_SCALE, MAX_SCALE)))
+        }
+    }
 }
 
 private fun PointerInputScope.hit(layout: OverlayLayout, p: Offset, style: OverlayStyle, handle: Float): Drag? {

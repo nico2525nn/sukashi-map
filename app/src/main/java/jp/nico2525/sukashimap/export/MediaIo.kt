@@ -8,6 +8,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.media.MediaMetadataRetriever
@@ -85,7 +87,8 @@ object MediaIo {
     fun thumbnail(source: Bitmap, maxEdge: Int): Bitmap {
         val scale = maxEdge.toFloat() / max(source.width, source.height)
         if (scale >= 1f) return source
-        return Bitmap.createScaledBitmap(source, (source.width * scale).roundToInt().coerceAtLeast(1), (source.height * scale).roundToInt().coerceAtLeast(1), true)
+        val (w, h) = (source.width * scale).roundToInt().coerceAtLeast(1) to (source.height * scale).roundToInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, w, h, true)
     }
 
     suspend fun readVideo(context: Context, uri: Uri): VideoInfo = withContext(Dispatchers.IO) {
@@ -174,8 +177,12 @@ object MediaIo {
         return out
     }
 
-    suspend fun exportPhoto(context: Context, uri: Uri, info: TransportInfo, style: OverlayStyle, crop: CropFrameSettings, slice: MapSlice?, format: ExportFormat, keepHdr: Boolean): Uri? =
+    /** Everything an export needs besides the source. */
+    data class Job(val info: TransportInfo, val style: OverlayStyle, val crop: CropFrameSettings, val slice: MapSlice?, val keepHdr: Boolean)
+
+    suspend fun exportPhoto(context: Context, uri: Uri, job: Job, format: ExportFormat): Uri? =
         withContext(Dispatchers.Default) {
+            val (info, style, crop, slice, keepHdr) = job
             val source = decode(context, uri, maxEdge = 4600) ?: return@withContext null
             val staged = applyCropAndFrame(source, crop)
             val overlay = Bitmap.createBitmap(staged.width, staged.height, Bitmap.Config.ARGB_8888)
@@ -251,20 +258,18 @@ object MediaIo {
         }
         val resolver = context.contentResolver
         val dest = resolver.insert(collection, values) ?: return null
-        try {
+        return runCatching {
             val out = resolver.openOutputStream(dest) ?: throw IOException("保存先を開けませんでした")
             out.use { stream -> file.inputStream().use { it.copyTo(stream) } }
             val published = resolver.update(dest, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             if (published <= 0) throw IOException("保存したファイルを公開できませんでした")
-            return dest
-        } catch (error: IOException) {
-            resolver.delete(dest, null, null)
-            throw error
-        }
+            dest
+        }.onFailure { resolver.delete(dest, null, null) }.getOrThrow()
     }
 
     /** Original-resolution MP4 with HDR kept when possible, falling back to an OpenGL tone-map to SDR. */
-    suspend fun exportVideo(context: Context, uri: Uri, info: TransportInfo, style: OverlayStyle, crop: CropFrameSettings, slice: MapSlice?, keepHdr: Boolean): Uri? {
+    suspend fun exportVideo(context: Context, uri: Uri, job: Job): Uri? {
+        val (info, style, crop, slice, keepHdr) = job
         val video = readVideo(context, uri)
         val (w, h) = video.width.coerceAtLeast(320) to video.height.coerceAtLeast(320)
         val overlay = withContext(Dispatchers.Default) {
@@ -272,7 +277,7 @@ object MediaIo {
                 val canvas = Canvas(bmp)
                 if (crop.margin > 0f) {
                     canvas.drawColor(crop.frameColorArgb)
-                    canvas.drawRect(inner(w, h, crop.margin), Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR) })
+                    canvas.drawRect(inner(w, h, crop.margin), Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) })
                 }
                 OverlayRenderer.render(context, canvas, w.toFloat(), h.toFloat(), info, style, slice)
             }

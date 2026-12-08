@@ -101,7 +101,10 @@ class Searches(private val vm: SukashiViewModel) {
     val airline = SearchSpec(
         "航空会社を検索",
         run = { q, _ ->
-            AirlinesCatalog.search(vm.airlines, q).map { a -> Option(a.code, a.label, "") { it.copy(flight = it.flight.copy(airline = a.code, airlineName = a.fullName)) } }
+            AirlinesCatalog.search(vm.airlines, q).map { a -> Option(a.code, a.label, "") { it.copy(flight = it.flight.copy(
+                airline = a.code,
+                airlineName = a.fullName,
+            )) } }
         },
         freeText = { text, info -> info.copy(flight = info.flight.copy(airline = text.uppercase(), airlineName = "")) },
     )

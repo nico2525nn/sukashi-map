@@ -74,24 +74,43 @@ fun CropSheet(thumb: Bitmap?, initial: CropFrameSettings, onDismiss: () -> Unit,
         }
         if (thumb != null) {
             SectionCard("比率", trailing = {
-                FilledTonalIconButton(onClick = { draft = draft.copy(isLandscapeOrientation = !draft.isLandscapeOrientation) }, shapes = IconButtonDefaults.shapes()) {
+                FilledTonalIconButton(
+                    onClick = { draft = draft.copy(isLandscapeOrientation = !draft.isLandscapeOrientation) },
+                    shapes = IconButtonDefaults.shapes(),
+                ) {
                     Icon(Icons.Rounded.ScreenRotation, "縦横切替")
                 }
             }) {
                 CropAspectPreset.entries.chunked(3).forEach { row ->
-                    SegmentedRow(row, draft.aspectPreset, { draft = draft.copy(aspectPreset = it) }, { if (draft.isLandscapeOrientation) it.landscapeLabel else it.label })
+                    SegmentedRow(
+                        row,
+                        draft.aspectPreset,
+                        { draft = draft.copy(aspectPreset = it) },
+                        { if (draft.isLandscapeOrientation) it.landscapeLabel else it.label },
+                    )
                 }
                 if (draft.aspectPreset == CropAspectPreset.FREE) {
-                    LabeledSlider("自由比率 (横/縦)", draft.freeAspectRatio, 0.4f..2.5f, { draft = draft.copy(freeAspectRatio = it) }, { String.format(Locale.US, "%.2f", it) })
+                    LabeledSlider(
+                        "自由比率 (横/縦)",
+                        draft.freeAspectRatio,
+                        0.4f..2.5f,
+                        { draft = draft.copy(freeAspectRatio = it) },
+                        { String.format(Locale.US, "%.2f", it) },
+                    )
                 }
             }
         }
-        SectionCard("余白フレーム") {
-            LabeledSlider("余白幅", draft.frameMarginRatio, 0f..CropFrameSettings.MAX_MARGIN, { draft = draft.copy(frameMarginRatio = it) })
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("背景色", style = MaterialTheme.typography.bodyMedium)
-                FRAME_COLORS.forEach { (argb, name) -> Swatch(argb, draft.frameColorArgb == argb, { draft = draft.copy(frameColorArgb = argb) }, name) }
-            }
+        FrameSection(draft) { draft = it }
+    }
+}
+
+@Composable
+private fun FrameSection(draft: CropFrameSettings, onChange: (CropFrameSettings) -> Unit) {
+    SectionCard("余白フレーム") {
+        LabeledSlider("余白幅", draft.frameMarginRatio, 0f..CropFrameSettings.MAX_MARGIN, { onChange(draft.copy(frameMarginRatio = it)) })
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("背景色", style = MaterialTheme.typography.bodyMedium)
+            FRAME_COLORS.forEach { (argb, name) -> Swatch(argb, draft.frameColorArgb == argb, { onChange(draft.copy(frameColorArgb = argb)) }, name) }
         }
     }
 }

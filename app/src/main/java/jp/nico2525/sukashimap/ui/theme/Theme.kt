@@ -34,5 +34,11 @@ fun SukashiTheme(themeMode: ThemeMode, dynamicColor: Boolean, content: @Composab
         dark -> SukashiDarkColorScheme
         else -> SukashiLightColorScheme
     }
-    MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), shapes = SukashiShapes, typography = SukashiTypography, content = content)
+    MaterialExpressiveTheme(
+        colorScheme = colors,
+        motionScheme = MotionScheme.expressive(),
+        shapes = SukashiShapes,
+        typography = SukashiTypography,
+        content = content,
+    )
 }

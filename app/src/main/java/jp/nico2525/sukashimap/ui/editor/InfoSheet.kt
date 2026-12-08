@@ -68,6 +68,7 @@ import jp.nico2525.sukashimap.model.GeoCoordinate
 import jp.nico2525.sukashimap.model.Journey
 import jp.nico2525.sukashimap.model.Leg
 import jp.nico2525.sukashimap.model.LocationDisplay
+import jp.nico2525.sukashimap.model.Place
 import jp.nico2525.sukashimap.model.Road
 import jp.nico2525.sukashimap.model.Spot
 import jp.nico2525.sukashimap.model.Train
@@ -92,6 +93,8 @@ fun modeIcon(mode: TransportMode): ImageVector = when (mode) {
     TransportMode.OTHER -> Icons.Rounded.DirectionsCar
     TransportMode.SPOT -> Icons.Rounded.Place
 }
+
+private val Place.airportLabel get() = if (code.isBlank()) "" else "$code · $name"
 
 private enum class InfoDialog { DATE, TIME, COORDINATES }
 
@@ -136,18 +139,7 @@ fun InfoSheet(vm: SukashiViewModel, state: EditorState, history: List<Leg>, onDi
         },
     ) {
         SegmentedRow(TransportMode.entries, draft.mode, { draft = draft.copy(mode = it) }, { it.label }, ::modeIcon)
-        val recent = history.filter { it.mode == draft.mode }
-        if (recent.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                recent.forEach { leg ->
-                    AssistChip(
-                        onClick = { draft = draft.with(leg) },
-                        leadingIcon = { Icon(Icons.Rounded.History, null, Modifier.size(16.dp)) },
-                        label = { Text(leg.summary, maxLines = 1) },
-                    )
-                }
-            }
-        }
+        HistoryChips(history.filter { it.mode == draft.mode }) { draft = draft.with(it) }
         LegSection(vm, draft, searches, onSearch = { search = it }, onChange = { draft = it })
         DateAndPlaceSection(draft, onChange = { draft = it }, onDialog = { dialog = it }, onSearch = { search = searches.photo }, onLocate = requestLocation)
         SectionCard("配置と地図") { PlacementControls(style) { style = it } }
@@ -159,20 +151,40 @@ fun InfoSheet(vm: SukashiViewModel, state: EditorState, history: List<Leg>, onDi
             search = null
         }
     }
+    dialog?.let { open ->
+        InfoDialogs(open, draft, onClose = { dialog = null }, onDraft = { draft = it }, onCoordinate = ::setCoordinate)
+    }
+}
+
+@Composable
+private fun HistoryChips(recent: List<Leg>, onPick: (Leg) -> Unit) {
+    if (recent.isEmpty()) return
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        recent.forEach { leg ->
+            AssistChip(
+                onClick = { onPick(leg) },
+                leadingIcon = { Icon(Icons.Rounded.History, null, Modifier.size(16.dp)) },
+                label = { Text(leg.summary, maxLines = 1) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun InfoDialogs(dialog: InfoDialog, draft: TransportInfo, onClose: () -> Unit, onDraft: (TransportInfo) -> Unit, onCoordinate: (Coord) -> Unit) {
     when (dialog) {
-        InfoDialog.DATE -> DateDialog(draft.taken, onDismiss = { dialog = null }) {
-            draft = draft.copy(taken = it)
-            dialog = null
+        InfoDialog.DATE -> DateDialog(draft.taken, onClose) {
+            onDraft(draft.copy(taken = it))
+            onClose()
         }
-        InfoDialog.TIME -> TimeDialog(draft.taken, onDismiss = { dialog = null }) {
-            draft = draft.copy(taken = it)
-            dialog = null
+        InfoDialog.TIME -> TimeDialog(draft.taken, onClose) {
+            onDraft(draft.copy(taken = it))
+            onClose()
         }
-        InfoDialog.COORDINATES -> CoordinateDialog(draft.photo.coord, onDismiss = { dialog = null }) {
-            dialog = null
-            setCoordinate(it)
+        InfoDialog.COORDINATES -> CoordinateDialog(draft.photo.coord, onClose) {
+            onClose()
+            onCoordinate(it)
         }
-        null -> Unit
     }
 }
 
@@ -195,59 +207,78 @@ private fun LegSection(vm: SukashiViewModel, draft: TransportInfo, searches: Sea
     SectionCard(title, trailing = swap) {
         when (leg) {
             is Flight -> {
-                PickerField("出発空港", leg.from.code.takeIf { it.isNotBlank() }?.let { "$it · ${leg.from.name}" }.orEmpty(), "空港を検索 (例: HND, KIX)", Icons.Rounded.FlightTakeoff) { onSearch(searches.airport(End.FROM)) }
-                PickerField("到着空港", leg.to.code.takeIf { it.isNotBlank() }?.let { "$it · ${leg.to.name}" }.orEmpty(), "空港を検索 (例: OKA, CTS)", Icons.Rounded.FlightLand) { onSearch(searches.airport(End.TO)) }
+                PickerField(
+                    "出発空港",
+                    leg.from.airportLabel,
+                    "空港を検索 (例: HND, KIX)",
+                    Icons.Rounded.FlightTakeoff,
+                    onClick = { onSearch(searches.airport(End.FROM)) },
+                )
+                PickerField("到着空港", leg.to.airportLabel, "空港を検索 (例: OKA, CTS)", Icons.Rounded.FlightLand, onClick = { onSearch(searches.airport(End.TO)) })
                 PickerField(
                     "航空会社", "${leg.airline} · ${leg.airlineName}".trim(' ', '·'), "航空会社を選択 (任意)", Icons.Rounded.Search,
                     onClear = { onChange(draft.with(leg.copy(airline = "", airlineName = ""))) }.takeIf { leg.airline.isNotBlank() },
-                ) { onSearch(searches.airline) }
+                    onClick = { onSearch(searches.airline) },
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Field("便名", leg.number, Modifier.weight(1f), "1731") { onChange(draft.with(leg.copy(number = it))) }
-                    Field("機体記号 (任意)", leg.registration, Modifier.weight(1f), "JA812A") { onChange(draft.with(leg.copy(registration = it.uppercase()))) }
+                    Field("便名", leg.number, { onChange(draft.with(leg.copy(number = it))) }, Modifier.weight(1f), "1731")
+                    Field(
+                        "機体記号 (任意)", leg.registration, { onChange(draft.with(leg.copy(registration = it.uppercase()))) }, Modifier.weight(1f), "JA812A",
+                    )
                 }
             }
             is Train -> TrainFields(vm, draft, leg, searches, onSearch, onChange)
             is Road -> {
-                Field("移動手段・タイトル (任意)", leg.title, placeholder = "Road Trip / Ferry") { onChange(draft.with(leg.copy(title = it))) }
-                PickerField("出発地", leg.from.name, "場所を検索", Icons.Rounded.Place) { onSearch(searches.place(End.FROM)) }
-                PickerField("目的地", leg.to.name, "場所を検索", Icons.Rounded.Place) { onSearch(searches.place(End.TO)) }
+                Field("移動手段・タイトル (任意)", leg.title, placeholder = "Road Trip / Ferry", onChange = { onChange(draft.with(leg.copy(title = it))) })
+                PickerField("出発地", leg.from.name, "場所を検索", Icons.Rounded.Place, onClick = { onSearch(searches.place(End.FROM)) })
+                PickerField("目的地", leg.to.name, "場所を検索", Icons.Rounded.Place, onClick = { onSearch(searches.place(End.TO)) })
             }
             is Spot -> listOf("1行目（メイン見出し）", "2行目（サブ見出し・任意）", "3行目（補足・任意）").forEachIndexed { i, label ->
-                Field(label, leg.lines.getOrElse(i) { "" }) { text ->
+                Field(label, leg.lines.getOrElse(i) { "" }, onChange = { text ->
                     onChange(draft.with(Spot(List(3) { if (it == i) text else leg.lines.getOrElse(it) { "" } })))
-                }
+                })
             }
         }
     }
 }
 
 @Composable
-private fun TrainFields(vm: SukashiViewModel, draft: TransportInfo, leg: Train, searches: Searches, onSearch: (SearchSpec) -> Unit, onChange: (TransportInfo) -> Unit) {
+private fun TrainFields(
+    vm: SukashiViewModel,
+    draft: TransportInfo,
+    leg: Train,
+    searches: Searches,
+    onSearch: (SearchSpec) -> Unit,
+    onChange: (TransportInfo) -> Unit,
+) {
     var candidates by remember { mutableStateOf(emptyList<String>()) }
     LaunchedEffect(leg.from, leg.to, leg.line, leg.company) {
         candidates = vm.rail.route(leg.copy(via = emptyList())).candidates
     }
-    PickerField(
-        "路線名", leg.line, "路線を検索（駅選択で自動判定も可）", Icons.Rounded.Train,
-        onClear = { onChange(draft.with(leg.copy(line = "", company = ""))) }.takeIf { leg.line.isNotBlank() },
-    ) { onSearch(searches.line) }
-    PickerField("出発駅", leg.from.name, "駅・都市名を検索", Icons.Rounded.Place) { onSearch(searches.station(End.FROM)) }
-    PickerField("到着駅", leg.to.name, "駅・都市名を検索", Icons.Rounded.Place) { onSearch(searches.station(End.TO)) }
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Field("列車名 (任意)", leg.name, Modifier.weight(1f), "はくたか 570") { onChange(draft.with(leg.copy(name = it))) }
-        Field("車両型式 (任意)", leg.vehicle, Modifier.weight(1f), "E7系") { onChange(draft.with(leg.copy(vehicle = it))) }
-    }
-    if (candidates.isNotEmpty()) {
-        Text("経由路線", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = leg.via.isEmpty(), onClick = { onChange(draft.with(leg.copy(via = emptyList()))) }, label = { Text("自動（最短）") })
-            candidates.forEach { key ->
-                val selected = key in leg.via
-                FilterChip(
-                    selected = selected,
-                    onClick = { onChange(draft.with(leg.copy(via = if (selected) leg.via - key else leg.via + key))) },
-                    label = { Text(RailwayRepository.formatViaChipLabel(key)) },
-                )
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PickerField(
+            "路線名", leg.line, "路線を検索（駅選択で自動判定も可）", Icons.Rounded.Train,
+            onClear = { onChange(draft.with(leg.copy(line = "", company = ""))) }.takeIf { leg.line.isNotBlank() },
+            onClick = { onSearch(searches.line) },
+        )
+        PickerField("出発駅", leg.from.name, "駅・都市名を検索", Icons.Rounded.Place, onClick = { onSearch(searches.station(End.FROM)) })
+        PickerField("到着駅", leg.to.name, "駅・都市名を検索", Icons.Rounded.Place, onClick = { onSearch(searches.station(End.TO)) })
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field("列車名 (任意)", leg.name, { onChange(draft.with(leg.copy(name = it))) }, Modifier.weight(1f), "はくたか 570")
+            Field("車両型式 (任意)", leg.vehicle, { onChange(draft.with(leg.copy(vehicle = it))) }, Modifier.weight(1f), "E7系")
+        }
+        if (candidates.isNotEmpty()) {
+            Text("経由路線", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = leg.via.isEmpty(), onClick = { onChange(draft.with(leg.copy(via = emptyList()))) }, label = { Text("自動（最短）") })
+                candidates.forEach { key ->
+                    val selected = key in leg.via
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onChange(draft.with(leg.copy(via = if (selected) leg.via - key else leg.via + key))) },
+                        label = { Text(RailwayRepository.formatViaChipLabel(key)) },
+                    )
+                }
             }
         }
     }
@@ -266,9 +297,9 @@ private fun DateAndPlaceSection(
         SegmentedRow(DateDisplay.entries, draft.dateDisplay, { onChange(draft.copy(dateDisplay = it)) }, { it.label })
         if (draft.dateDisplay != DateDisplay.NONE) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip(draft.taken.format(DateTimeFormatter.ofPattern("yyyy/MM/dd")), Icons.Rounded.CalendarToday) { onDialog(InfoDialog.DATE) }
+                Chip({ onDialog(InfoDialog.DATE) }, draft.taken.format(DateTimeFormatter.ofPattern("yyyy/MM/dd")), Icons.Rounded.CalendarToday)
                 if (draft.dateDisplay == DateDisplay.DATE_AND_TIME) {
-                    Chip(draft.taken.format(DateTimeFormatter.ofPattern("HH:mm")), Icons.Rounded.Schedule) { onDialog(InfoDialog.TIME) }
+                    Chip({ onDialog(InfoDialog.TIME) }, draft.taken.format(DateTimeFormatter.ofPattern("HH:mm")), Icons.Rounded.Schedule)
                 }
             }
         }
@@ -280,27 +311,27 @@ private fun DateAndPlaceSection(
                     detail = coord?.let { GeoCoordinate.format(it.lat, it.lon) } ?: "座標が未設定 — 検索・座標入力・現在地から設定できます",
                 )
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Chip("場所を検索", Icons.Rounded.Search, onSearch)
-                    Chip("座標入力", Icons.Rounded.EditLocationAlt) { onDialog(InfoDialog.COORDINATES) }
-                    Chip("現在地", Icons.Rounded.MyLocation, onLocate)
-                    if (coord != null || photo.name.isNotBlank()) Chip("クリア", Icons.Rounded.Clear) { onChange(draft.withPhoto(null, "")) }
+                    Chip(onSearch, "場所を検索", Icons.Rounded.Search)
+                    Chip({ onDialog(InfoDialog.COORDINATES) }, "座標入力", Icons.Rounded.EditLocationAlt)
+                    Chip(onLocate, "現在地", Icons.Rounded.MyLocation)
+                    if (coord != null || photo.name.isNotBlank()) Chip({ onChange(draft.withPhoto(null, "")) }, "クリア", Icons.Rounded.Clear)
                 }
             }
         }
         Text("撮影地ラベルの表示", style = MaterialTheme.typography.bodyMediumEmphasized)
         SegmentedRow(LocationDisplay.entries, photo.display, { onChange(draft.copy(photo = photo.copy(display = it))) }, { it.label })
         if (photo.display == LocationDisplay.NAME) {
-            Field("表示する地名", photo.name, placeholder = "Osaka, Japan") { onChange(draft.copy(photo = photo.copy(name = it))) }
+            Field("表示する地名", photo.name, placeholder = "Osaka, Japan", onChange = { onChange(draft.copy(photo = photo.copy(name = it))) })
         }
     }
 }
 
 @Composable
-private fun Chip(label: String, icon: ImageVector, onClick: () -> Unit) =
+private fun Chip(onClick: () -> Unit, label: String, icon: ImageVector) =
     AssistChip(onClick = onClick, leadingIcon = { Icon(icon, null, Modifier.size(16.dp)) }, label = { Text(label) })
 
 @Composable
-private fun Field(label: String, value: String, modifier: Modifier = Modifier.fillMaxWidth(), placeholder: String = "", onChange: (String) -> Unit) =
+private fun Field(label: String, value: String, onChange: (String) -> Unit, modifier: Modifier = Modifier.fillMaxWidth(), placeholder: String = "") =
     OutlinedTextField(value, onChange, modifier, label = { Text(label) }, placeholder = { Text(placeholder) }, singleLine = true)
 
 @Composable
@@ -323,11 +354,15 @@ private fun LabeledValue(label: String, value: String, icon: ImageVector, detail
 }
 
 @Composable
-private fun PickerField(label: String, value: String, placeholder: String, icon: ImageVector, onClear: (() -> Unit)? = null, onClick: () -> Unit) {
+private fun PickerField(label: String, value: String, placeholder: String, icon: ImageVector, onClick: () -> Unit, onClear: (() -> Unit)? = null) {
     OutlinedCard(onClick = onClick, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) { LabeledValue(label, value.ifBlank { placeholder }, icon, placeholder = value.isBlank()) }
-            onClear?.let { IconButton(onClick = it, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.Clear, "クリア", Modifier.size(18.dp)) } }
+            onClear?.let { IconButton(
+                onClick = it,
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier.size(36.dp),
+            ) { Icon(Icons.Rounded.Clear, "クリア", Modifier.size(18.dp)) } }
         }
     }
 }
@@ -348,7 +383,10 @@ private fun DateDialog(taken: LocalDateTime, onDismiss: () -> Unit, onPick: (Loc
         onDismissRequest = onDismiss,
         confirmButton = {
             TextButton(onClick = {
-                picker.selectedDateMillis?.let { onPick(LocalDateTime.of(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate(), taken.toLocalTime())) } ?: onDismiss()
+                picker.selectedDateMillis?.let { onPick(LocalDateTime.of(
+                    Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate(),
+                    taken.toLocalTime(),
+                )) } ?: onDismiss()
             }, shapes = ButtonDefaults.shapes()) { Text("決定") }
         },
         dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("キャンセル") } },

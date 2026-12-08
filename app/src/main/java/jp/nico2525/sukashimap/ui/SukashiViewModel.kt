@@ -239,9 +239,10 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _state.update { it.copy(busy = if (video) Busy.SAVING_VIDEO else Busy.SAVING_IMAGE) }
             val result = runCatching {
+                val job = MediaIo.Job(s.info, s.style, s.crop, s.slice, settings.preserveHdr)
                 when (media) {
-                    is Media.Photo -> MediaIo.exportPhoto(context, media.uri, s.info, s.style, s.crop, s.slice, fmt, settings.preserveHdr)
-                    is Media.Video -> MediaIo.exportVideo(context, media.uri, s.info, s.style, s.crop, s.slice, settings.preserveHdr)
+                    is Media.Photo -> MediaIo.exportPhoto(context, media.uri, job, fmt)
+                    is Media.Video -> MediaIo.exportVideo(context, media.uri, job)
                 }
             }
             _state.update { it.copy(busy = null) }

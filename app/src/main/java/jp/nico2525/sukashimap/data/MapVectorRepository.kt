@@ -28,10 +28,12 @@ class PackedRing(
     val bounds: GeoBounds get() = GeoBounds(minLon.toDouble(), maxLon.toDouble(), minLat.toDouble(), maxLat.toDouble())
     val area: Float get() = (maxLon - minLon) * (maxLat - minLat)
 
+    private fun inBox(x: Float, y: Float, pad: Float) = x in (minLon - pad)..(maxLon + pad) && y in (minLat - pad)..(maxLat + pad)
+
     fun containsPoint(p: Coord): Boolean {
         val x = p.lon.toFloat()
         val y = p.lat.toFloat()
-        if (!isClosedPolygon || pointCount < 3 || x < minLon || x > maxLon || y < minLat || y > maxLat) return false
+        if (!isClosedPolygon || pointCount < 3 || !inBox(x, y, 0f)) return false
         var inside = false
         var j = pointCount - 1
         for (i in 0 until pointCount) {
@@ -47,7 +49,7 @@ class PackedRing(
     fun isNearVertex(p: Coord, tolDeg: Float): Boolean {
         val x = p.lon.toFloat()
         val y = p.lat.toFloat()
-        if (x < minLon - tolDeg || x > maxLon + tolDeg || y < minLat - tolDeg || y > maxLat + tolDeg) return false
+        if (!inBox(x, y, tolDeg)) return false
         return (0 until pointCount).any { i ->
             val dx = lonLatPairs[i * 2] - x
             val dy = lonLatPairs[i * 2 + 1] - y

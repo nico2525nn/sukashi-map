@@ -21,13 +21,7 @@ object GeoCoordinate {
      * and DMS (`35°39'30.6"N`). A hemisphere letter of the other axis is rejected, so `35.6W` is not a latitude.
      */
     fun parse(text: String, isLatitude: Boolean): Double? {
-        var normalized = text.trim().uppercase(Locale.US)
-            .replace('，', ',').replace('　', ' ').replace('−', '-').replace('–', '-')
-        if (normalized.isEmpty()) return null
-        // A lone comma is a decimal separator unless the input is sexagesimal (`48,8587 N`).
-        if (normalized.none { it in "'\"′″:" } && normalized.count { it == ',' } == 1) {
-            normalized = normalized.replace(',', '.')
-        }
+        val normalized = normalize(text).ifEmpty { return null }
         val (positive, negative) = if (isLatitude) 'N' to 'S' else 'E' to 'W'
         if (normalized.any { it in "NSEW" && it != positive && it != negative }) return null
         val direction = listOf(positive, negative).firstOrNull { it in normalized }
@@ -40,6 +34,13 @@ object GeoCoordinate {
         }
         val limit = if (isLatitude) 90.0 else 180.0
         return signed.takeIf { it.isFinite() && it in -limit..limit }
+    }
+
+    /** Upper-cased, full-width/dash variants folded; a lone comma becomes a decimal point unless sexagesimal (`48,8587 N`). */
+    private fun normalize(text: String): String {
+        val folded = text.trim().uppercase(Locale.US).replace('，', ',').replace('　', ' ').replace('−', '-').replace('–', '-')
+        val decimalComma = folded.none { it in "'\"′″:" } && folded.count { it == ',' } == 1
+        return if (decimalComma) folded.replace(',', '.') else folded
     }
 
     private fun parseDms(text: String): Double? {

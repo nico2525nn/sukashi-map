@@ -2,6 +2,8 @@ package jp.nico2525.sukashimap.ui.editor
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.layout.onSizeChanged
@@ -36,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import jp.nico2525.sukashimap.model.Corner
 import jp.nico2525.sukashimap.model.MAX_SCALE
 import jp.nico2525.sukashimap.model.MAX_ZOOM
@@ -95,62 +98,10 @@ fun StyleSheet(
             StyleTab.entries.forEach { Tab(selected = tab == it, onClick = { tab = it }, text = { Text(it.label) }) }
         }
         when (tab) {
-            StyleTab.COLOR -> {
-                SectionCard("テキスト") { ColorSwatchRow("文字色", style.textColor, { onChange(style.copy(textColor = it)) }, eyedropperSource) }
-                SectionCard("地図") {
-                    SwitchRow("地図を表示", style.showMap, { onChange(style.copy(showMap = it)) })
-                    if (style.showMap && showRouteColor) ColorSwatchRow("ルート線", style.routeColor, { onChange(style.copy(routeColor = it)) }, eyedropperSource)
-                    if (style.showMap) ColorSwatchRow("海岸線・境界線", style.borderColor, { onChange(style.copy(borderColor = it)) }, eyedropperSource)
-                }
-            }
-            StyleTab.FONT -> SectionCard("フォント") {
-                OverlayFont.entries.forEach { font ->
-                    val sample = if (font == OverlayFont.JP_SANS || font == OverlayFont.JP_SERIF) "日本語の透かし · 京都駅 · 2026/05/25" else "NH 1731 · KIX → OKA · 2026/05/25"
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        leadingContent = { RadioButton(selected = style.font == font, onClick = { onChange(style.copy(font = font)) }) },
-                        supportingContent = { Text(sample, fontFamily = font.composeFamily, style = MaterialTheme.typography.bodySmall) },
-                        modifier = Modifier.clip(MaterialTheme.shapes.medium).clickable { onChange(style.copy(font = font)) },
-                    ) { Text(font.displayName, fontFamily = font.composeFamily, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium) }
-                }
-            }
-            StyleTab.SIZE -> SectionCard("サイズ（%）・配置") {
-                PlacementControls(style, onChange)
-                val scale = MIN_SCALE..MAX_SCALE
-                fun Placement.scaled(v: Float) = copy(scale = v)
-                LabeledSlider("文字全体", style.text.scale, scale, { onChange(style.copy(text = style.text.scaled(it))) })
-                TextRole.entries.forEach { role ->
-                    LabeledSlider(role.label, style.size(role), scale, { onChange(style.copy(sizes = style.sizes + (role to it))) })
-                }
-                LabeledSlider("地図", style.map.scale, scale, { onChange(style.copy(map = style.map.scaled(it))) })
-                LabeledSlider("地図内部ズーム", style.zoom, MIN_ZOOM..MAX_ZOOM, { onChange(style.copy(zoom = it)) }, { String.format(Locale.US, "%.2f×", it) })
-                OutlinedButton(onClick = onReset, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Rounded.RestartAlt, null)
-                    Text("位置・拡大率をリセット")
-                }
-            }
-            StyleTab.PRESET -> SectionCard(
-                "保存済みプリセット",
-                trailing = {
-                    FilledTonalButton(onClick = { naming = "" }, shapes = ButtonDefaults.shapes()) {
-                        Icon(Icons.Rounded.Add, null)
-                        Text("現在のスタイルを保存")
-                    }
-                },
-            ) {
-                presets.forEach { preset ->
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        supportingContent = { Text(preset.style.font.displayName) },
-                        trailingContent = if (preset.isCustom) {
-                            { IconButton(onClick = { onDeletePreset(preset.id) }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.DeleteOutline, "削除") } }
-                        } else {
-                            null
-                        },
-                        modifier = Modifier.clip(MaterialTheme.shapes.medium).clickable { onChange(preset.style) },
-                    ) { Text(preset.name, style = MaterialTheme.typography.bodyLargeEmphasized) }
-                }
-            }
+            StyleTab.COLOR -> ColorTab(style, eyedropperSource, showRouteColor, onChange)
+            StyleTab.FONT -> FontTab(style, onChange)
+            StyleTab.SIZE -> SizeTab(style, onChange, onReset)
+            StyleTab.PRESET -> PresetTab(presets, onApply = onChange, onDelete = onDeletePreset, onSave = { naming = "" })
         }
     }
     naming?.let { name ->
@@ -166,5 +117,70 @@ fun StyleSheet(
             },
             dismissButton = { TextButton(onClick = { naming = null }, shapes = ButtonDefaults.shapes()) { Text("キャンセル") } },
         )
+    }
+}
+
+@Composable
+private fun ColorTab(style: OverlayStyle, eyedropperSource: Bitmap?, showRouteColor: Boolean, onChange: (OverlayStyle) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        SectionCard("テキスト") { ColorSwatchRow("文字色", style.textColor, { onChange(style.copy(textColor = it)) }, eyedropperSource) }
+        SectionCard("地図") {
+            SwitchRow("地図を表示", style.showMap, { onChange(style.copy(showMap = it)) })
+            if (style.showMap && showRouteColor) ColorSwatchRow("ルート線", style.routeColor, { onChange(style.copy(routeColor = it)) }, eyedropperSource)
+            if (style.showMap) ColorSwatchRow("海岸線・境界線", style.borderColor, { onChange(style.copy(borderColor = it)) }, eyedropperSource)
+        }
+    }
+}
+
+@Composable
+private fun FontTab(style: OverlayStyle, onChange: (OverlayStyle) -> Unit) = SectionCard("フォント") {
+    OverlayFont.entries.forEach { font ->
+        val japanese = font == OverlayFont.JP_SANS || font == OverlayFont.JP_SERIF
+        val sample = if (japanese) "日本語の透かし · 京都駅 · 2026/05/25" else "NH 1731 · KIX → OKA · 2026/05/25"
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            leadingContent = { RadioButton(selected = style.font == font, onClick = { onChange(style.copy(font = font)) }) },
+            supportingContent = { Text(sample, fontFamily = font.composeFamily, style = MaterialTheme.typography.bodySmall) },
+            modifier = Modifier.clip(MaterialTheme.shapes.medium).clickable { onChange(style.copy(font = font)) },
+        ) { Text(font.displayName, fontFamily = font.composeFamily, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium) }
+    }
+}
+
+@Composable
+private fun SizeTab(style: OverlayStyle, onChange: (OverlayStyle) -> Unit, onReset: () -> Unit) = SectionCard("サイズ（%）・配置") {
+    PlacementControls(style, onChange)
+    val scale = MIN_SCALE..MAX_SCALE
+    LabeledSlider("文字全体", style.text.scale, scale, { onChange(style.copy(text = style.text.copy(scale = it))) })
+    TextRole.entries.forEach { role -> LabeledSlider(role.label, style.size(role), scale, { onChange(style.copy(sizes = style.sizes + (role to it))) }) }
+    LabeledSlider("地図", style.map.scale, scale, { onChange(style.copy(map = style.map.copy(scale = it))) })
+    LabeledSlider("地図内部ズーム", style.zoom, MIN_ZOOM..MAX_ZOOM, { onChange(style.copy(zoom = it)) }, { String.format(Locale.US, "%.2f×", it) })
+    OutlinedButton(onClick = onReset, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
+        Icon(Icons.Rounded.RestartAlt, null)
+        Text("位置・拡大率をリセット")
+    }
+}
+
+@Composable
+private fun PresetTab(presets: List<StylePreset>, onApply: (OverlayStyle) -> Unit, onDelete: (String) -> Unit, onSave: () -> Unit) = SectionCard(
+    "保存済みプリセット",
+    trailing = {
+        FilledTonalButton(onClick = onSave, shapes = ButtonDefaults.shapes()) {
+            Icon(Icons.Rounded.Add, null)
+            Text("現在のスタイルを保存")
+        }
+    },
+) {
+    presets.forEach { preset ->
+        val delete: (@Composable () -> Unit)? = if (preset.isCustom) {
+            { IconButton(onClick = { onDelete(preset.id) }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.DeleteOutline, "削除") } }
+        } else {
+            null
+        }
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            supportingContent = { Text(preset.style.font.displayName) },
+            trailingContent = delete,
+            modifier = Modifier.clip(MaterialTheme.shapes.medium).clickable { onApply(preset.style) },
+        ) { Text(preset.name, style = MaterialTheme.typography.bodyLargeEmphasized) }
     }
 }

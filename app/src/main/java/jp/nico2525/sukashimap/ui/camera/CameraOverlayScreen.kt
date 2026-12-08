@@ -2,6 +2,8 @@ package jp.nico2525.sukashimap.ui.camera
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.Context
+import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,120 +78,51 @@ import jp.nico2525.sukashimap.ui.editor.Sheet
 import kotlinx.coroutines.delay
 import java.io.File
 
+private val CAMERA_PERMISSIONS = arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+
 @Composable
-fun CameraOverlayScreen(vm: SukashiViewModel, onCaptured: () -> Unit, onBack: () -> Unit) {
+fun CameraOverlayScreen(vm: SukashiViewModel, onCapture: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current
     val state by vm.state.collectAsState()
     val prefs by vm.prefsState.collectAsState()
     var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
-    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted = it[Manifest.permission.CAMERA] == true }
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        granted = it[Manifest.permission.CAMERA] == true
+    }
     var backLens by remember { mutableStateOf(true) }
     var flash by remember { mutableStateOf(false) }
-    var focus by remember { mutableStateOf<Offset?>(null) }
     var sheet by remember { mutableStateOf<Sheet?>(null) }
-    var camera by remember { mutableStateOf<Camera?>(null) }
-    var capturing by remember { mutableStateOf(false) }
-    val latestCamera by rememberUpdatedState(camera)
     val capture = remember { ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build() }
-    val preview = remember {
-        PreviewView(context).apply {
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        if (!granted) permissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-    }
-    // Binding goes through ProcessCameraProvider; unbinding on dispose stops a late bind from leaking the camera.
-    DisposableEffect(granted, backLens, flash) {
-        var active = true
-        capture.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
-        val future = ProcessCameraProvider.getInstance(context)
-        if (granted) {
-            future.addListener({
-                if (!active) return@addListener
-                runCatching {
-                    val provider = future.get()
-                    provider.unbindAll()
-                    val selector = if (backLens) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
-                    camera = provider.bindToLifecycle(lifecycle, selector, Preview.Builder().build().also { it.surfaceProvider = preview.surfaceProvider }, capture)
-                }.onFailure { vm.message("カメラ起動エラー: ${it.localizedMessage.orEmpty()}") }
-            }, ContextCompat.getMainExecutor(context))
-        }
-        onDispose {
-            active = false
-            future.addListener({ runCatching { future.get().unbindAll() } }, ContextCompat.getMainExecutor(context))
-        }
-    }
-    LaunchedEffect(focus) {
-        if (focus != null) {
-            delay(900)
-            focus = null
-        }
-    }
-    val takePhoto = {
-        if (granted && !capturing) {
-            capturing = true
-            val file = File(File(context.cacheDir, "captures").apply { mkdirs() }, "camera_${System.currentTimeMillis()}.jpg")
-            capture.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    capturing = false
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                    vm.openMedia(uri, fromCamera = true, onReady = onCaptured)
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    capturing = false
-                    vm.message("撮影エラー: ${exception.localizedMessage}")
-                }
-            })
-        }
-    }
+    var capturing by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { if (!granted) permissions.launch(CAMERA_PERMISSIONS) }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (granted) {
-            AndroidView(
-                factory = { preview },
-                modifier = Modifier.fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, _, zoom, _ ->
-                            val cam = latestCamera ?: return@detectTransformGestures
-                            val z = cam.cameraInfo.zoomState.value ?: return@detectTransformGestures
-                            cam.cameraControl.setZoomRatio((z.zoomRatio * zoom).coerceIn(z.minZoomRatio, z.maxZoomRatio))
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            focus = offset
-                            latestCamera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(preview.meteringPointFactory.createPoint(offset.x, offset.y)).build())
-                        }
-                    },
-            )
+            CameraPreview(vm, capture, backLens, flash)
             Canvas(Modifier.fillMaxSize()) {
                 drawIntoCanvas { OverlayRenderer.render(context, it.nativeCanvas, size.width, size.height, state.info, state.style, state.slice) }
-                focus?.let { drawCircle(Color.White, 30.dp.toPx(), it, style = Stroke(2.dp.toPx())) }
             }
         } else {
-            Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Icon(Icons.Rounded.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(48.dp))
-                Text("カメラの権限が必要です", style = MaterialTheme.typography.titleMediumEmphasized, color = Color.White)
-                Button(onClick = { permissions.launch(arrayOf(Manifest.permission.CAMERA)) }, shapes = ButtonDefaults.shapes()) { Text("権限を許可") }
-            }
+            PermissionPrompt({ permissions.launch(arrayOf(Manifest.permission.CAMERA)) }, Modifier.align(Alignment.Center))
         }
-        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            TonalButton(Icons.AutoMirrored.Rounded.ArrowBack, "戻る", onBack)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TonalButton(if (flash) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff, "フラッシュ切替") { flash = !flash }
-                TonalButton(Icons.Rounded.Cameraswitch, "カメラ切替") { backLens = !backLens }
-            }
-        }
+        CameraTopBar(flash, onBack, onFlash = { flash = !flash }, onSwitch = { backLens = !backLens })
         Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 24.dp)) {
             HorizontalFloatingToolbar(
                 expanded = true,
                 colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
-                floatingActionButton = { FloatingToolbarDefaults.VibrantFloatingActionButton(onClick = takePhoto) { Icon(Icons.Rounded.PhotoCamera, "撮影") } },
+                floatingActionButton = {
+                    FloatingToolbarDefaults.VibrantFloatingActionButton(onClick = {
+                        if (granted && !capturing) {
+                            capturing = true
+                            takePhoto(
+                                context,
+                                capture,
+                                onSaved = { uri -> vm.openMedia(uri, fromCamera = true, onReady = onCapture) },
+                                onError = vm::message,
+                            ) { capturing = false }
+                        }
+                    }) { Icon(Icons.Rounded.PhotoCamera, "撮影") }
+                },
             ) {
                 IconButton(onClick = { sheet = Sheet.INFO }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.Route, "ルート情報") }
                 IconButton(onClick = { sheet = Sheet.STYLE }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.Palette, "スタイル") }
@@ -197,6 +130,112 @@ fun CameraOverlayScreen(vm: SukashiViewModel, onCaptured: () -> Unit, onBack: ()
         }
     }
     OverlaySheets(vm, state, prefs, sheet, onClose = { sheet = null })
+}
+
+/** Live preview with pinch zoom and tap-to-focus; rebinding on lens/flash changes and unbinding on dispose. */
+@Composable
+private fun CameraPreview(vm: SukashiViewModel, capture: ImageCapture, backLens: Boolean, flash: Boolean) {
+    val context = LocalContext.current
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var focus by remember { mutableStateOf<Offset?>(null) }
+    val latestCamera by rememberUpdatedState(camera)
+    val preview = remember {
+        PreviewView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+    BindCamera(vm, preview, capture, backLens, flash) { camera = it }
+    LaunchedEffect(focus) {
+        delay(900)
+        focus = null
+    }
+    Box(Modifier.fillMaxSize()) {
+    AndroidView(
+        factory = { preview },
+        modifier = Modifier.fillMaxSize()
+            .pointerInput(Unit) {
+                detectTransformGestures { _, _, zoom, _ ->
+                    val cam = latestCamera ?: return@detectTransformGestures
+                    val z = cam.cameraInfo.zoomState.value ?: return@detectTransformGestures
+                    cam.cameraControl.setZoomRatio((z.zoomRatio * zoom).coerceIn(z.minZoomRatio, z.maxZoomRatio))
+                }
+            }
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    focus = offset
+                    latestCamera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(preview.meteringPointFactory.createPoint(
+                        offset.x,
+                        offset.y,
+                    )).build())
+                }
+            },
+    )
+    Canvas(Modifier.fillMaxSize()) { focus?.let { drawCircle(Color.White, 30.dp.toPx(), it, style = Stroke(2.dp.toPx())) } }
+    }
+}
+
+/** Binds preview + capture to the lifecycle; rebinding on lens/flash changes and unbinding on dispose. */
+@Composable
+private fun BindCamera(vm: SukashiViewModel, preview: PreviewView, capture: ImageCapture, backLens: Boolean, flash: Boolean, onBind: (Camera) -> Unit) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current
+    DisposableEffect(backLens, flash) {
+        var active = true
+        capture.flashMode = if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            if (active) {
+                runCatching {
+                    val provider = future.get()
+                    provider.unbindAll()
+                    val selector = if (backLens) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+                    val previewUseCase = Preview.Builder().build().also { it.surfaceProvider = preview.surfaceProvider }
+                    onBind(provider.bindToLifecycle(lifecycle, selector, previewUseCase, capture))
+                }.onFailure { vm.message("カメラ起動エラー: ${it.localizedMessage.orEmpty()}") }
+            }
+        }, ContextCompat.getMainExecutor(context))
+        onDispose {
+            active = false
+            future.addListener({ runCatching { future.get().unbindAll() } }, ContextCompat.getMainExecutor(context))
+        }
+    }
+}
+
+private fun takePhoto(context: Context, capture: ImageCapture, onSaved: (Uri) -> Unit, onError: (String) -> Unit, onDone: () -> Unit) {
+    val file = File(File(context.cacheDir, "captures").apply { mkdirs() }, "camera_${System.currentTimeMillis()}.jpg")
+    val options = ImageCapture.OutputFileOptions.Builder(file).build()
+    capture.takePicture(options, ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageSavedCallback {
+        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+            onDone()
+            onSaved(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file))
+        }
+
+        override fun onError(exception: ImageCaptureException) {
+            onDone()
+            onError("撮影エラー: ${exception.localizedMessage}")
+        }
+    })
+}
+
+@Composable
+private fun PermissionPrompt(onRequest: () -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Icon(Icons.Rounded.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(48.dp))
+        Text("カメラの権限が必要です", style = MaterialTheme.typography.titleMediumEmphasized, color = Color.White)
+        Button(onClick = onRequest, shapes = ButtonDefaults.shapes()) { Text("権限を許可") }
+    }
+}
+
+@Composable
+private fun CameraTopBar(flash: Boolean, onBack: () -> Unit, onFlash: () -> Unit, onSwitch: () -> Unit) {
+    Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        TonalButton(Icons.AutoMirrored.Rounded.ArrowBack, "戻る", onBack)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TonalButton(if (flash) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff, "フラッシュ切替", onFlash)
+            TonalButton(Icons.Rounded.Cameraswitch, "カメラ切替", onSwitch)
+        }
+    }
 }
 
 @Composable
