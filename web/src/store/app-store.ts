@@ -5,6 +5,7 @@ import {
   defaultOverlayStyle,
   defaultTransportInfo,
   type AppSettings,
+  type Coord2,
   type CropFrameSettings,
   type MediaAsset,
   type OverlayStyle,
@@ -82,32 +83,54 @@ interface LegacyStyle {
   mapCorner?: OverlayStyle['map']['corner']
   textScale?: number
   mapBoxScale?: number
+  textFreePos?: Coord2 | null
+  mapFreePos?: Coord2 | null
+  titleScale?: number
+  subtitleScale?: number
+  locationScale?: number
+  dateScale?: number
+  mapInternalZoom?: number
+  mapInternalPanX?: number
+  mapInternalPanY?: number
+}
+
+const LEGACY_DEFAULTS: Required<LegacyStyle> = {
+  font: defaultOverlayStyle.font,
+  textColor: defaultOverlayStyle.textColor,
+  routeColor: defaultOverlayStyle.routeColor,
+  borderColor: defaultOverlayStyle.borderColor,
+  showMap: defaultOverlayStyle.showMap,
+  showOriginPlaneBadge: defaultOverlayStyle.showOriginPlaneBadge,
+  textCorner: defaultOverlayStyle.text.corner,
+  mapCorner: defaultOverlayStyle.map.corner,
+  textScale: 1,
+  mapBoxScale: 1,
+  textFreePos: null,
+  mapFreePos: null,
+  titleScale: 1,
+  subtitleScale: 1,
+  locationScale: 1,
+  dateScale: 1,
+  mapInternalZoom: 1,
+  mapInternalPanX: 0,
+  mapInternalPanY: 0,
 }
 
 export function migrateStyle(old: LegacyStyle = {}): OverlayStyle {
-  const d = defaultOverlayStyle
-  const {
-    font = d.font,
-    textColor = d.textColor,
-    routeColor = d.routeColor,
-    borderColor = d.borderColor,
-    showMap = d.showMap,
-    showOriginPlaneBadge = d.showOriginPlaneBadge,
-    textCorner = d.text.corner,
-    mapCorner = d.map.corner,
-    textScale = 1,
-    mapBoxScale = 1,
-  } = old
+  const o: Required<LegacyStyle> = { ...LEGACY_DEFAULTS, ...old }
   return {
-    ...d,
-    font,
-    textColor,
-    routeColor,
-    borderColor,
-    showMap,
-    showOriginPlaneBadge,
-    text: { corner: textCorner, free: null, scale: textScale },
-    map: { corner: mapCorner, free: null, scale: mapBoxScale },
+    ...defaultOverlayStyle,
+    font: o.font,
+    textColor: o.textColor,
+    routeColor: o.routeColor,
+    borderColor: o.borderColor,
+    showMap: o.showMap,
+    showOriginPlaneBadge: o.showOriginPlaneBadge,
+    text: { corner: o.textCorner, free: o.textFreePos, scale: o.textScale },
+    map: { corner: o.mapCorner, free: o.mapFreePos, scale: o.mapBoxScale },
+    sizes: { title: o.titleScale, subtitle: o.subtitleScale, location: o.locationScale, date: o.dateScale },
+    zoom: o.mapInternalZoom,
+    pan: { x: o.mapInternalPanX, y: o.mapInternalPanY },
   }
 }
 

@@ -147,6 +147,24 @@ describe('migrateStyle', () => {
     expect(style.sizes).toEqual(defaultOverlayStyle.sizes)
     expect(migrateStyle(undefined)).toEqual(defaultOverlayStyle)
   })
+  it('keeps per-role sizes, dragged positions and map zoom/pan', () => {
+    const style = migrateStyle({
+      titleScale: 1.5,
+      subtitleScale: 0.8,
+      locationScale: 1.2,
+      dateScale: 0.9,
+      textFreePos: { x: 0.2, y: 0.8 },
+      mapFreePos: { x: 0.7, y: 0.3 },
+      mapInternalZoom: 2,
+      mapInternalPanX: 0.25,
+      mapInternalPanY: -0.1,
+    })
+    expect(style.sizes).toEqual({ title: 1.5, subtitle: 0.8, location: 1.2, date: 0.9 })
+    expect(style.text.free).toEqual({ x: 0.2, y: 0.8 })
+    expect(style.map.free).toEqual({ x: 0.7, y: 0.3 })
+    expect(style.zoom).toBe(2)
+    expect(style.pan).toEqual({ x: 0.25, y: -0.1 })
+  })
 })
 
 const textSizes = (row: Row | undefined) => row?.spans.flatMap((s) => (s.kind === 'text' ? [s.size] : [])) ?? []
