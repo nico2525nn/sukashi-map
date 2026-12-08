@@ -103,6 +103,12 @@ private val LOCATION_PERMISSIONS = arrayOf(Manifest.permission.ACCESS_FINE_LOCAT
 @Composable
 fun InfoSheet(vm: SukashiViewModel, state: EditorState, history: List<Leg>, onDismiss: () -> Unit) {
     var draft by remember { mutableStateOf(state.info) }
+    var seededPhoto by remember { mutableStateOf(state.info.photo) }
+    // A location label geocoded after the sheet opened flows into the draft unless the user changed the photo.
+    LaunchedEffect(state.info.photo) {
+        if (draft.photo == seededPhoto) draft = draft.copy(photo = state.info.photo)
+        seededPhoto = state.info.photo
+    }
     var style by remember { mutableStateOf(state.style) }
     var search by remember { mutableStateOf<SearchSpec?>(null) }
     var dialog by remember { mutableStateOf<InfoDialog?>(null) }

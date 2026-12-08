@@ -195,11 +195,24 @@ export function InfoSheet() {
   /** Bumped by every edit, close and media change; stale async results compare it. */
   const generation = useRef(0)
 
+  /** The store photo the draft was seeded with; while the draft still holds it, late location results flow in. */
+  const seededPhoto = useRef(info.photo)
+
   useEffect(() => {
     generation.current++
     setBusy(null)
-    if (open) setDraft(useAppStore.getState().info)
+    if (!open) return
+    const current = useAppStore.getState().info
+    seededPhoto.current = current.photo
+    setDraft(current)
   }, [open, mediaUrl])
+
+  useEffect(() => {
+    const seeded = seededPhoto.current
+    if (info.photo === seeded) return
+    seededPhoto.current = info.photo
+    setDraft((d) => (d.photo === seeded ? { ...d, photo: info.photo } : d))
+  }, [info.photo])
 
   const modeHistory = useMemo(() => history.filter((h) => h.mode === draft.mode).slice(0, 5), [history, draft.mode])
 
