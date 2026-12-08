@@ -169,13 +169,24 @@ fun LabeledSlider(
     range: ClosedFloatingPointRange<Float>,
     onChange: (Float) -> Unit,
     valueText: (Float) -> String = { String.format(Locale.US, "%.0f%%", it * 100f) },
+    onCommit: (() -> Unit)? = null,
 ) {
+    // The dragged value lives here, so a slide recomposes this row only, not the whole sheet.
+    var local by remember(value) { mutableFloatStateOf(value) }
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodyMedium)
-            Text(valueText(value), style = MaterialTheme.typography.labelLargeEmphasized)
+            Text(valueText(local), style = MaterialTheme.typography.labelLargeEmphasized)
         }
-        Slider(value = value.coerceIn(range), onValueChange = onChange, valueRange = range)
+        Slider(
+            value = local.coerceIn(range),
+            onValueChange = {
+                local = it
+                onChange(it)
+            },
+            valueRange = range,
+            onValueChangeFinished = onCommit,
+        )
     }
 }
 

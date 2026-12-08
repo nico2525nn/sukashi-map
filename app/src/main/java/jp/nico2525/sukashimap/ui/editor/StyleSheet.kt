@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,6 +81,8 @@ fun StyleSheet(
     eyedropperSource: Bitmap?,
     showRouteColor: Boolean,
     onChange: (OverlayStyle) -> Unit,
+    onPreview: (OverlayStyle) -> Unit,
+    onCommit: () -> Unit,
     onReset: () -> Unit,
     onSavePreset: (String) -> Unit,
     onDeletePreset: (String) -> Unit,
@@ -100,7 +103,7 @@ fun StyleSheet(
         when (tab) {
             StyleTab.COLOR -> ColorTab(style, eyedropperSource, showRouteColor, onChange)
             StyleTab.FONT -> FontTab(style, onChange)
-            StyleTab.SIZE -> SizeTab(style, onChange, onReset)
+            StyleTab.SIZE -> SizeTab(style, onChange, onPreview, onCommit, onReset)
             StyleTab.PRESET -> PresetTab(presets, onApply = onChange, onDelete = onDeletePreset, onSave = { naming = "" })
         }
     }
@@ -147,13 +150,24 @@ private fun FontTab(style: OverlayStyle, onChange: (OverlayStyle) -> Unit) = Sec
 }
 
 @Composable
-private fun SizeTab(style: OverlayStyle, onChange: (OverlayStyle) -> Unit, onReset: () -> Unit) = SectionCard("サイズ（%）・配置") {
+private fun SizeTab(
+    style: OverlayStyle,
+    onChange: (OverlayStyle) -> Unit,
+    onPreview: (OverlayStyle) -> Unit,
+    onCommit: () -> Unit,
+    onReset: () -> Unit,
+) = SectionCard("サイズ（%）・配置") {
     PlacementControls(style, onChange)
+    // Sliders only preview (drawn without recomposing the editor) and commit when the finger lifts.
+    val current by rememberUpdatedState(style)
+    val slider = @Composable { label: String, value: Float, range: ClosedFloatingPointRange<Float>, update: OverlayStyle.(Float) -> OverlayStyle ->
+        LabeledSlider(label, value, range, { onPreview(current.update(it)) }, onCommit = onCommit)
+    }
     val scale = MIN_SCALE..MAX_SCALE
-    LabeledSlider("文字全体", style.text.scale, scale, { onChange(style.copy(text = style.text.copy(scale = it))) })
-    TextRole.entries.forEach { role -> LabeledSlider(role.label, style.size(role), scale, { onChange(style.copy(sizes = style.sizes + (role to it))) }) }
-    LabeledSlider("地図", style.map.scale, scale, { onChange(style.copy(map = style.map.copy(scale = it))) })
-    LabeledSlider("地図内部ズーム", style.zoom, MIN_ZOOM..MAX_ZOOM, { onChange(style.copy(zoom = it)) }, { String.format(Locale.US, "%.2f×", it) })
+    slider("文字全体", style.text.scale, scale) { copy(text = text.copy(scale = it)) }
+    TextRole.entries.forEach { role -> slider(role.label, style.size(role), scale) { copy(sizes = sizes + (role to it)) } }
+    slider("地図", style.map.scale, scale) { copy(map = map.copy(scale = it)) }
+    LabeledSlider("地図内部ズーム", style.zoom, MIN_ZOOM..MAX_ZOOM, { onPreview(current.copy(zoom = it)) }, { String.format(Locale.US, "%.2f×", it) }, onCommit)
     OutlinedButton(onClick = onReset, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
         Icon(Icons.Rounded.RestartAlt, null)
         Text("位置・拡大率をリセット")

@@ -5,6 +5,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.location.LocationManager
 import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import jp.nico2525.sukashimap.data.AirlineEntry
@@ -91,6 +94,9 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
     val prefsState: StateFlow<UserPrefs> = prefs.state.stateIn(viewModelScope, SharingStarted.Eagerly, UserPrefs())
     private val _state = MutableStateFlow(EditorState())
     val state: StateFlow<EditorState> = _state.asStateFlow()
+
+    /** Style shown while a slider is held; read only while drawing, so sliding never recomposes the editor. */
+    var preview by mutableStateOf<OverlayStyle?>(null)
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages = _messages.asSharedFlow()
 
@@ -121,7 +127,6 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
      * routing and reverse geocoding follow in the background and never delay first display.
      */
     fun openMedia(uri: Uri, fromCamera: Boolean = false, onReady: () -> Unit = {}) {
-        PerfClock.start()
         listOf(mediaJob, infoJob, geoJob, cropJob).forEach { it?.cancel() }
         mediaJob = viewModelScope.launch {
             _state.update { it.copy(busy = Busy.LOADING) }
@@ -290,16 +295,4 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
             lm.getProviders(true).mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time }?.let { Coord(it.longitude, it.latitude) }
         }.getOrNull()
     }
-}
-
-/** Photo-open timing written to logcat (tag SukashiPerf) for before/after measurements. */
-object PerfClock {
-    @Volatile
-    private var start = 0L
-
-    fun start() {
-        start = android.os.SystemClock.elapsedRealtime()
-    }
-
-    fun log(event: String) = android.util.Log.i("SukashiPerf", "$event ${android.os.SystemClock.elapsedRealtime() - start} ms")
 }

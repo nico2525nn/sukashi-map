@@ -77,6 +77,7 @@ object MediaIo {
                 var sample = 1
                 val (w, h) = info.size.width to info.size.height
                 while (max(w, h) / sample > maxEdge || (w.toLong() / sample) * (h / sample) > maxPixels) sample *= 2
+                // Power-of-two sampling happens inside the JPEG decoder; an arbitrary target size costs a rescale pass.
                 decoder.setTargetSampleSize(sample)
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }

@@ -37,7 +37,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,12 +70,11 @@ import jp.nico2525.sukashimap.model.MIN_ZOOM
 import jp.nico2525.sukashimap.model.NormOffset
 import jp.nico2525.sukashimap.model.OverlayStyle
 import jp.nico2525.sukashimap.model.Target
-import jp.nico2525.sukashimap.render.MapCache
+import jp.nico2525.sukashimap.render.OverlayCache
 import jp.nico2525.sukashimap.render.OverlayLayout
 import jp.nico2525.sukashimap.render.OverlayRenderer
 import jp.nico2525.sukashimap.ui.EditorState
 import jp.nico2525.sukashimap.ui.Media
-import jp.nico2525.sukashimap.ui.PerfClock
 import jp.nico2525.sukashimap.ui.SukashiViewModel
 import kotlinx.coroutines.delay
 import kotlin.math.hypot
@@ -99,11 +97,6 @@ private class LayoutHolder(var value: OverlayLayout? = null)
 @Composable
 fun OverlayStage(vm: SukashiViewModel, state: EditorState, modifier: Modifier = Modifier) {
     val media = state.media ?: return
-    LaunchedEffect(media.uri) {
-        withFrameNanos { }
-        withFrameNanos { }
-        PerfClock.log("photo-shown")
-    }
     BoxWithConstraints(modifier.padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         val aspect = (media.width.toFloat() / media.height.coerceAtLeast(1)).coerceIn(0.3f, 3.2f)
         val (w, h) = if (maxWidth / maxHeight > aspect) maxHeight * aspect to maxHeight else maxWidth to maxWidth / aspect
@@ -129,14 +122,17 @@ fun OverlayStage(vm: SukashiViewModel, state: EditorState, modifier: Modifier = 
 @Composable
 private fun OverlayCanvas(vm: SukashiViewModel, state: EditorState) {
     val context = LocalContext.current
-    val cache = remember { MapCache() }
+    val cache = remember { OverlayCache() }
     val layout = remember { LayoutHolder() }
     // Gesture state is read only inside the draw lambda, so dragging redraws without recomposing the editor.
     var live by remember { mutableStateOf<OverlayStyle?>(null) }
     var drag by remember { mutableStateOf<Drag?>(null) }
     var token by remember { mutableIntStateOf(0) }
     val latest by rememberUpdatedState(state)
-    LaunchedEffect(state.style) { if (drag == null) live = null }
+    LaunchedEffect(state.style) {
+        if (drag == null) live = null
+        vm.preview = null
+    }
     LaunchedEffect(state.style, state.info, state.slice) {
         delay(180)
         token++
@@ -153,7 +149,7 @@ private fun OverlayCanvas(vm: SukashiViewModel, state: EditorState) {
             )
         },
     ) {
-        val style = live ?: state.style
+        val style = live ?: vm.preview ?: state.style
         if (state.media is Media.Video && state.crop.margin > 0f) drawMatte(state.crop.frameColorArgb, state.crop.margin)
         drawIntoCanvas { canvas ->
             val result = OverlayRenderer.render(
@@ -166,7 +162,7 @@ private fun OverlayCanvas(vm: SukashiViewModel, state: EditorState) {
                 state.slice,
                 cache,
                 token,
-                drag != null,
+                drag != null || vm.preview != null,
             )
             layout.value = result
             drag?.let { active -> result.bounds(active.target)?.let { highlight(it.left, it.top, it.right, it.bottom, accent) } }

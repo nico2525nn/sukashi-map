@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.core.graphics.ColorUtils
+import jp.nico2525.sukashimap.model.Corner
 import jp.nico2525.sukashimap.model.Flight
 import jp.nico2525.sukashimap.model.Leg
 import jp.nico2525.sukashimap.model.MAX_SCALE
@@ -76,7 +77,13 @@ private data class MapKey(
  * resize or pinch is in flight (gesture active, or [settleToken] unchanged) the raster is transformed instead of
  * re-projecting thousands of coastline vertices, and a new token re-rasterizes exactly.
  */
-class MapCache {
+/** Preview raster caches for both overlays; exports draw directly. */
+class OverlayCache {
+    internal val map = MapCache()
+    internal val text = TextCache()
+}
+
+internal class MapCache {
     private var bitmap: Bitmap? = null
     private var key: MapKey? = null
     private var token = -1
@@ -132,17 +139,18 @@ object OverlayRenderer {
         info: TransportInfo,
         style: OverlayStyle,
         slice: MapSlice?,
-        cache: MapCache? = null,
+        cache: OverlayCache? = null,
         settleToken: Int = 0,
         interactive: Boolean = false,
     ): OverlayLayout {
         val frame = Frame(width, height)
         val map = if (style.showMap && slice != null) {
-            if (cache != null) cache.draw(canvas, frame, info, style, slice, settleToken, interactive) else drawMap(canvas, frame, info, style, slice)
+            if (cache != null) cache.map.draw(canvas, frame, info, style, slice, settleToken, interactive) else drawMap(canvas, frame, info, style, slice)
         } else {
             null
         }
-        return OverlayLayout(drawText(context, canvas, frame, info, style), map)
+        val text = cache?.text?.draw(context, canvas, frame, info, style) ?: drawText(context, canvas, frame, info, style)
+        return OverlayLayout(text, map)
     }
 }
 
@@ -201,7 +209,27 @@ private class TextKit(context: Context, val overlay: OverlayStyle, unit: Float) 
     }
 }
 
-private fun drawText(context: Context, canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle): RectF {
+/** Laid-out text rows; [pad] leaves room for glyph shadows when rasterized on their own. */
+private class TextBlock(val rows: List<Row>, val kit: TextKit) {
+    val width = rows.maxOfOrNull { it.width } ?: 0f
+    val height = rows.sumOf { it.height.toDouble() }.toFloat()
+    val pad = 16f * kit.base * MAX_SCALE
+
+    fun draw(canvas: Canvas, left: Float, top: Float, alignRight: Boolean) {
+        var y = top
+        for (row in rows) {
+            var x = if (alignRight) left + width - row.width else left
+            val baseline = y + row.height * 0.78f
+            row.spans.forEach { span ->
+                drawSpan(canvas, span, x, baseline, kit)
+                x += span.width
+            }
+            y += row.height
+        }
+    }
+}
+
+private fun textBlock(context: Context, frame: Frame, info: TransportInfo, style: OverlayStyle): TextBlock {
     val kit = TextKit(context, style, frame.unit)
     val rows = legRows(kit, info.leg, frame.width) + listOfNotNull(
         info.locationText?.let { loc ->
@@ -213,20 +241,66 @@ private fun drawText(context: Context, canvas: Canvas, frame: Frame, info: Trans
             Row(listOf(kit.text(date, 25f, u, alpha = 205, shadowMul = 0.75f, face = kit.bold)), 34f * u)
         },
     )
+    return TextBlock(rows, kit)
+}
+
+/** An empty block still reports a small hit area at the margin so it can be found and dragged. */
+private fun placeText(frame: Frame, style: OverlayStyle, w: Float, h: Float, base: Float): RectF {
     val m = frame.textMargin
-    if (rows.isEmpty()) return RectF(m, m, m + 100f * kit.base, m + 50f * kit.base)
-    val block = frame.place(style.text, rows.maxOf { it.width }, rows.sumOf { it.height.toDouble() }.toFloat(), m, m * 0.3f)
-    var top = block.top
-    for (row in rows) {
-        var x = if (style.text.corner.isRight) block.right - row.width else block.left
-        val baseline = top + row.height * 0.78f
-        row.spans.forEach { span ->
-            drawSpan(canvas, span, x, baseline, kit)
-            x += span.width
-        }
-        top += row.height
+    if (w <= 0f) return RectF(m, m, m + 100f * base, m + 50f * base)
+    return frame.place(style.text, w, h, m, m * 0.3f)
+}
+
+private fun drawText(context: Context, canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle): RectF {
+    val block = textBlock(context, frame, info, style)
+    return placeText(frame, style, block.width, block.height, block.kit.base).also { block.draw(canvas, it.left, it.top, style.text.corner.isRight) }
+}
+
+/** What the text raster depends on: everything but the block's position. */
+private data class TextKey(
+    val w: Float,
+    val h: Float,
+    val leg: Leg,
+    val location: String?,
+    val date: String?,
+    val style: OverlayStyle,
+)
+
+/**
+ * Preview-only raster of the text block, drawn on the CPU once per content change. Moving the block only blits it,
+ * and size changes re-rasterize on the CPU instead of re-blurring every glyph shadow on the GPU each frame.
+ */
+internal class TextCache {
+    private var bitmap: Bitmap? = null
+    private var key: TextKey? = null
+    private var size = RectF()
+    private var pad = 0f
+    private var base = 0f
+
+    internal fun draw(context: Context, canvas: Canvas, frame: Frame, info: TransportInfo, style: OverlayStyle): RectF {
+        // Position-only fields are normalised out of the key.
+        val alignment = if (style.text.corner.isRight) Corner.TOP_RIGHT else Corner.TOP_LEFT
+        val keyStyle = style.copy(text = Placement(alignment, scale = style.text.scale), map = Placement(Corner.TOP_LEFT), zoom = 1f, pan = NormOffset(0f, 0f))
+        val next = TextKey(frame.width, frame.height, info.leg, info.locationText, info.dateText, keyStyle)
+        if (next != key) rebuild(textBlock(context, frame, info, style), next)
+        val rect = placeText(frame, style, size.width(), size.height(), base)
+        bitmap?.let { canvas.drawBitmap(it, rect.left - pad, rect.top - pad, null) }
+        return rect
     }
-    return block
+
+    private fun rebuild(block: TextBlock, next: TextKey) {
+        key = next
+        size = RectF(0f, 0f, block.width, block.height)
+        pad = block.pad
+        base = block.kit.base
+        if (block.rows.isEmpty()) {
+            bitmap = null
+            return
+        }
+        val raster = Bitmap.createBitmap(ceil(block.width + 2 * pad).toInt(), ceil(block.height + 2 * pad).toInt(), Bitmap.Config.ARGB_8888)
+        block.draw(Canvas(raster), pad, pad, next.style.text.corner.isRight)
+        bitmap = raster
+    }
 }
 
 private fun drawSpan(canvas: Canvas, span: Span, x: Float, baseline: Float, kit: TextKit) {

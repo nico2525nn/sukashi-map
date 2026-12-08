@@ -104,7 +104,7 @@ fun EditorScreen(vm: SukashiViewModel, snackbar: SnackbarHostState, onOpenCamera
                 EmptyState(pickMedia, onOpenCamera, Modifier.align(Alignment.Center))
             } else {
                 val inset by animateDpAsState(
-                    if (sheet == Sheet.STYLE) (if (styleHeight > 0.dp) styleHeight else styleMax) + 24.dp else 96.dp,
+                    if (sheet == Sheet.STYLE) (if (styleHeight > 0.dp) styleHeight else styleMax) + 56.dp else 96.dp,
                     label = "stageInset",
                 )
                 Column(Modifier.fillMaxSize().padding(bottom = inset), horizontalAlignment = Alignment.CenterHorizontally) {

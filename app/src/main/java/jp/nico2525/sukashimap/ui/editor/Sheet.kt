@@ -31,6 +31,8 @@ fun OverlaySheets(
             eyedropperSource = (state.media as? Media.Photo)?.thumb,
             showRouteColor = state.info.leg !is Spot,
             onChange = { style -> vm.updateStyle { style } },
+            onPreview = { vm.preview = it },
+            onCommit = { vm.preview?.let { preview -> vm.updateStyle { preview } } },
             onReset = vm::resetLayout,
             onSavePreset = vm::savePreset,
             onDeletePreset = vm::deletePreset,
