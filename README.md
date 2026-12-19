@@ -15,7 +15,7 @@ Material Design 3 Expressive (`androidx.compose.material3:material3:1.5.0-rc01`)
 - **撮影地の設定**: 写真の EXIF GPS を自動読み取り。地名検索・度分秒/小数の緯度経度入力・端末の現在地から後付け設定も可能。地名 / 緯度・経度 / 非表示を切り替え
 - **要素別サイズ**: 全体・タイトル・サブタイトル・座標/地名・日付・地図をそれぞれ50〜250%で調整
 - **配置**: テキストと地図をそれぞれ左上・右上・左下・右下から独立して選択。ドラッグ移動、角ハンドル拡大縮小 (`0.5×–2.5×`)、2本指地図ズーム・パン (`0.5×–5.0×`)
-- **スタイル調整**: 文字色・ルート線色・海岸線色（プリセット・カスタムHSV/HEX・写真スポイト）、9種のフォント（Noto Sans JP / Noto Serif JP を含む）、切り抜き・余白枠
+- **スタイル調整**: 文字色・ルート線色・海岸線色（プリセット・カスタムHSV/HEX・写真スポイト）、フォント選択（Android 9種・Web 8種、Noto Sans JP / Noto Serif JP を含む）、切り抜き・余白枠
 - **高画質保存・カメラ撮影**: 写真（JPEG / PNG、Android 14+ Ultra HDR 保持）、動画（Media3 Transformer 元解像度オーバーレイ書き出し）、CameraX ライブ透過プレビュー撮影
 
 ## バージョニング
@@ -48,4 +48,4 @@ JPEG に書き込む GPS は、実際に設定された撮影座標のみです�
 - 湖沼データ: 国土地理院 地球地図日本
 - 世界地図・空港: Natural Earth / U.S. Census Bureau / OpenFlights
 - 道路経路・地名検索: © OpenStreetMap contributors / Project OSRM / Photon
-- フォント: Barlow, JetBrains Mono, DM Sans, Outfit, ARTEMIS INTER, Kaisei Tokumin（同梱）、Noto Sans JP, Noto Serif JP（Android版はシステムフォント、Web版はSIL Open Font License 1.1）
+- フォント: Default（Androidシステム）、Barlow, JetBrains Mono, DM Sans, Outfit, ARTEMIS INTER, Kaisei Tokumin（同梱）、Noto Sans JP, Noto Serif JP（Android版はシステムフォント、Web版はSIL Open Font License 1.1）
