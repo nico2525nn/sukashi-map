@@ -48,4 +48,4 @@ JPEG に書き込む GPS は、実際に設定された撮影座標のみです�
 - 湖沼データ: 国土地理院 地球地図日本
 - 世界地図・空港: Natural Earth / U.S. Census Bureau / OpenFlights
 - 道路経路・地名検索: © OpenStreetMap contributors / Project OSRM / Photon
-- フォント: Barlow, JetBrains Mono, DM Sans, Outfit, Kaisei Tokumin (SIL Open Font License 1.1)
+- フォント: Barlow, JetBrains Mono, DM Sans, Outfit, ARTEMIS INTER, Kaisei Tokumin（同梱）、Noto Sans JP, Noto Serif JP（Android版はシステムフォント、Web版はSIL Open Font License 1.1）
