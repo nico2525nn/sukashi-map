@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import jp.nico2525.sukashimap.attempt
 import jp.nico2525.sukashimap.data.AirlinesCatalog
 import jp.nico2525.sukashimap.data.PlaceCandidate
 import jp.nico2525.sukashimap.model.End
@@ -49,10 +50,13 @@ import kotlinx.coroutines.launch
 /** A search result that knows how to apply itself to the draft. */
 class Option(val key: String, val title: String, val subtitle: String, val apply: (TransportInfo) -> TransportInfo)
 
+/** [notice] tells what is missing from [options] when part of the search failed. */
+class SearchResult(val options: List<Option>, val notice: String? = null)
+
 /** One picker: how to search, and (unless a coordinate is required) how to accept the typed text as-is. */
 class SearchSpec(
     val title: String,
-    val run: suspend (query: String, draft: TransportInfo) -> List<Option>,
+    val run: suspend (query: String, draft: TransportInfo) -> SearchResult,
     val freeText: (suspend (text: String, draft: TransportInfo) -> TransportInfo)? = null,
 )
 
@@ -68,10 +72,18 @@ private fun placeOption(p: PlaceCandidate, apply: (TransportInfo) -> TransportIn
 private fun named(end: End) = { text: String, info: TransportInfo -> info.withEnd(end, Place(name = text)) }
 
 class Searches(private val vm: SukashiViewModel) {
+    private suspend fun places(query: String, draft: TransportInfo, option: (PlaceCandidate) -> Option): SearchResult {
+        // Bundled lists answer at once; the public geocoder is only asked when typing pauses.
+        if (query.isNotBlank()) delay(250)
+        val found = vm.places.search(query, draft.photo.coord)
+        return SearchResult(found.places.map(option), found.failure?.let { "オンライン検索に失敗しました（$it）。内蔵データの候補だけを表示しています" })
+    }
+
     fun airport(end: End) = SearchSpec(
         endTitle(end, "出発空港を検索", "到着空港を検索"),
         run = { q, _ ->
-            vm.airports.search(q).map { a -> Option("${a.iata}-${a.icao}", "${a.code} — ${a.name}", "${a.city}, ${a.country}") { it.withEnd(end, a.place) } }
+            val airports = vm.airports.search(q)
+            SearchResult(airports.map { a -> Option("${a.iata}-${a.icao}", "${a.code} — ${a.name}", "${a.city}, ${a.country}") { it.withEnd(end, a.place) } })
         },
         freeText = { text, info -> info.withEnd(end, vm.airports.findByCode(text)?.place ?: Place(code = text.uppercase())) },
     )
@@ -86,25 +98,26 @@ class Searches(private val vm: SukashiViewModel) {
                     moved.copy(train = moved.train.copy(line = moved.train.line.ifBlank { s.line }, company = s.company))
                 }
             }
-            val places = if (q.isBlank()) emptyList() else vm.places.search(q, draft.photo.coord)
-            stations + places.map { p -> placeOption(p) { it.withEnd(end, Place(p.name, "", p.coord)) } }
+            if (q.isBlank()) return@SearchSpec SearchResult(stations)
+            val places = places(q, draft) { p -> placeOption(p) { it.withEnd(end, Place(p.name, "", p.coord)) } }
+            SearchResult(stations + places.options, places.notice)
         },
         freeText = named(end),
     )
 
     fun place(end: End) = SearchSpec(
         endTitle(end, "出発地を検索", "目的地を検索"),
-        run = { q, draft -> vm.places.search(q, draft.photo.coord).map { p -> placeOption(p) { it.withEnd(end, Place(p.name, "", p.coord)) } } },
+        run = { q, draft -> places(q, draft) { p -> placeOption(p) { it.withEnd(end, Place(p.name, "", p.coord)) } } },
         freeText = named(end),
     )
 
     val airline = SearchSpec(
         "航空会社を検索",
         run = { q, _ ->
-            AirlinesCatalog.search(vm.airlines, q).map { a -> Option(a.code, a.label, "") { it.copy(flight = it.flight.copy(
+            SearchResult(AirlinesCatalog.search(vm.airlines, q).map { a -> Option(a.code, a.label, "") { it.copy(flight = it.flight.copy(
                 airline = a.code,
                 airlineName = a.fullName,
-            )) } }
+            )) } })
         },
         freeText = { text, info -> info.copy(flight = info.flight.copy(airline = text.uppercase(), airlineName = "")) },
     )
@@ -113,13 +126,14 @@ class Searches(private val vm: SukashiViewModel) {
     val line = SearchSpec(
         "路線を検索",
         run = { q, draft ->
-            vm.rail.searchLines(q, draft.photo.coord).map { l ->
+            val lines = vm.rail.searchLines(q, draft.photo.coord).map { l ->
                 Option("${l.company}::${l.line}", l.line, l.company) { info ->
                     val same = info.train.line == l.line && info.train.company == l.company
                     val train = info.train.copy(line = l.line, company = l.company)
                     info.copy(train = if (same) train else train.copy(from = Place(), to = Place(), via = emptyList()))
                 }
             }
+            SearchResult(lines)
         },
         freeText = { text, info -> info.copy(train = info.train.copy(line = text, company = "")) },
     )
@@ -127,7 +141,7 @@ class Searches(private val vm: SukashiViewModel) {
     val photo = SearchSpec(
         "撮影地を検索",
         run = { q, draft ->
-            vm.places.search(q, draft.photo.coord).map { p ->
+            places(q, draft) { p ->
                 val label = listOf(p.name, p.subtitle).filter { it.isNotBlank() }.distinct().joinToString(", ")
                 placeOption(p) { it.withPhoto(p.coord, label, p.countryCode) }
             }
@@ -138,11 +152,11 @@ class Searches(private val vm: SukashiViewModel) {
 @Composable
 fun SearchSheet(spec: SearchSpec, draft: TransportInfo, onDismiss: () -> Unit, onPick: (TransportInfo) -> Unit) {
     var query by remember { mutableStateOf("") }
-    var options by remember { mutableStateOf(emptyList<Option>()) }
+    var result by remember { mutableStateOf<SearchResult?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(query) {
         if (query.isNotEmpty()) delay(100)
-        options = spec.run(query, draft)
+        result = attempt("Search failed") { spec.run(query, draft) }.getOrElse { SearchResult(emptyList(), "検索に失敗しました") }
     }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -175,15 +189,27 @@ fun SearchSheet(spec: SearchSpec, draft: TransportInfo, onDismiss: () -> Unit, o
                     modifier = Modifier.align(Alignment.End),
                 ) { Text("「${query.trim()}」を直接入力") }
             }
-            LazyColumn(Modifier.weight(1f)) {
-                items(options) { option ->
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        supportingContent = option.subtitle.takeIf { it.isNotBlank() }?.let { { Text(it) } },
-                        modifier = Modifier.clickable { onPick(option.apply(draft)) },
-                    ) { Text(option.title, fontWeight = FontWeight.Bold) }
-                }
+            result?.let { found -> SearchResults(found, onPick = { onPick(it.apply(draft)) }, modifier = Modifier.weight(1f)) }
+        }
+    }
+}
+
+@Composable
+private fun SearchResults(result: SearchResult, onPick: (Option) -> Unit, modifier: Modifier = Modifier) {
+    LazyColumn(modifier) {
+        val notice = result.notice ?: "候補が見つかりません。別のキーワードで検索してください".takeIf { result.options.isEmpty() }
+        if (notice != null) {
+            item {
+                val color = if (result.notice != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                Text(notice, Modifier.padding(vertical = 8.dp), color, style = MaterialTheme.typography.bodyMedium)
             }
+        }
+        items(result.options) { option ->
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                supportingContent = option.subtitle.takeIf { it.isNotBlank() }?.let { { Text(it) } },
+                modifier = Modifier.clickable { onPick(option) },
+            ) { Text(option.title, fontWeight = FontWeight.Bold) }
         }
     }
 }

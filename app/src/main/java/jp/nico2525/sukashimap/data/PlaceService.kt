@@ -4,23 +4,36 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.os.Build
+import jp.nico2525.sukashimap.HttpException
+import jp.nico2525.sukashimap.attempt
+import jp.nico2525.sukashimap.failureReason
 import jp.nico2525.sukashimap.model.Coord
 import jp.nico2525.sukashimap.model.GeoCoordinate
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.cos
 import kotlin.math.hypot
 
 data class PlaceCandidate(val name: String, val subtitle: String, val coord: Coord, val countryCode: String)
+
+/** [failure] says why the online half is missing; null when the list is complete. */
+data class PlaceSearch(val places: List<PlaceCandidate>, val failure: String?)
 
 data class GeoLabel(val label: String, val countryCode: String)
 
@@ -35,15 +48,17 @@ class PlaceService(private val context: Context, private val maps: MapVectorRepo
         context.tsv("prefectures.tsv").map { Prefecture(it[0], it[1], Coord(it[3].toDouble(), it[2].toDouble())) }
     }
 
-    suspend fun search(query: String, bias: Coord?): List<PlaceCandidate> = withContext(Dispatchers.IO) {
+    suspend fun search(query: String, bias: Coord?): PlaceSearch = withContext(Dispatchers.IO) {
         val q = query.trim()
-        if (q.isEmpty()) return@withContext curated.take(15)
+        if (q.isEmpty()) return@withContext PlaceSearch(curated.take(15), null)
         val local = curated.filter { it.name.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true) }
         val biasParams = bias?.let { "&lat=${it.lat}&lon=${it.lon}" }.orEmpty()
-        val features = httpJson("https://photon.komoot.io/api/?q=${URLEncoder.encode(q, "UTF-8")}&limit=12$biasParams", 4000)
-            ?.optJSONArray("features") ?: JSONArray()
+        val url = "https://photon.komoot.io/api/?q=${URLEncoder.encode(q, "UTF-8")}&limit=12$biasParams"
+        val response = attempt("Photon search failed") { httpJson(url, 4000) }
+        val features = response.getOrNull()?.optJSONArray("features") ?: JSONArray()
         val remote = (0 until features.length()).mapNotNull { photonCandidate(features.optJSONObject(it)) }
-        (local + remote).distinctBy { "${it.name}:${(it.coord.lat * 100).toInt()}:${(it.coord.lon * 100).toInt()}" }.take(18)
+        val places = (local + remote).distinctBy { "${it.name}:${(it.coord.lat * 100).toInt()}:${(it.coord.lon * 100).toInt()}" }.take(18)
+        PlaceSearch(places, response.exceptionOrNull()?.let(::failureReason))
     }
 
     private fun photonCandidate(feature: JSONObject?): PlaceCandidate? {
@@ -55,12 +70,18 @@ class PlaceService(private val context: Context, private val maps: MapVectorRepo
         return PlaceCandidate(name, subtitle, Coord(coords.optDouble(0), coords.optDouble(1)), props.optString("countrycode").uppercase())
     }
 
-    /** OSRM driving route through the photo location when it is on the way; empty on failure. */
+    /** OSRM driving route through the photo location when it is on the way; empty when no road connects them, throws on failure. */
     suspend fun drivingRoute(from: Coord, to: Coord, photo: Coord?): List<List<Coord>> = withContext(Dispatchers.IO) {
         val stops = listOfNotNull(from, photo?.takeIf { shouldUsePhotoAsVia(from, to, it) }, to)
         val url = "https://router.project-osrm.org/route/v1/driving/${stops.joinToString(";") { "${it.lon},${it.lat}" }}" +
             "?overview=full&geometries=geojson"
-        val coords = httpJson(url, 6000)?.optJSONArray("routes")?.optJSONObject(0)
+        val response = try {
+            httpJson(url, 6000)
+        } catch (error: HttpException) {
+            // OSRM answers "NoRoute" / "NoSegment" (e.g. across an ocean) with 400.
+            if (error.status == 400) return@withContext emptyList() else throw error
+        }
+        val coords = response.optJSONArray("routes")?.optJSONObject(0)
             ?.optJSONObject("geometry")?.optJSONArray("coordinates") ?: return@withContext emptyList()
         val raw = (0 until coords.length()).map { coords.getJSONArray(it).let { c -> Coord(c.getDouble(0), c.getDouble(1)) } }
         listOfNotNull(simplifyRdpMeters(raw, 150.0).takeIf { it.size >= 2 })
@@ -79,12 +100,17 @@ class PlaceService(private val context: Context, private val maps: MapVectorRepo
         maps.countryAt(c)?.let { GeoLabel(it.name, it.id) } ?: GeoLabel(GeoCoordinate.format(c.lat, c.lon), "")
     }
 
-    private suspend fun systemGeocode(c: Coord): GeoLabel? = runCatching {
+    private suspend fun systemGeocode(c: Coord): GeoLabel? = attempt("System geocoder failed") {
         if (!Geocoder.isPresent()) return null
         val geocoder = Geocoder(context, Locale.getDefault())
         val address: Address? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            withTimeoutOrNull(4_000) {
-                suspendCancellableCoroutine { cont -> geocoder.getFromLocation(c.lat, c.lon, 1) { cont.resume(it.firstOrNull()) } }
+            withTimeout(4_000) {
+                suspendCancellableCoroutine { cont ->
+                    geocoder.getFromLocation(c.lat, c.lon, 1, object : Geocoder.GeocodeListener {
+                        override fun onGeocode(addresses: MutableList<Address>) = cont.resume(addresses.firstOrNull())
+                        override fun onError(errorMessage: String?) = cont.resumeWithException(IOException("Geocoder: $errorMessage"))
+                    })
+                }
             }
         } else {
             @Suppress("DEPRECATION")
@@ -95,17 +121,29 @@ class PlaceService(private val context: Context, private val maps: MapVectorRepo
         label.takeIf { it.isNotBlank() }?.let { GeoLabel(it, address?.countryCode.orEmpty()) }
     }.getOrNull()
 
-    private fun httpJson(url: String, timeoutMs: Int): JSONObject? = runCatching {
+    /** Cancelling the caller drops the connection, so an outdated search stops instead of running to its end. */
+    private suspend fun httpJson(url: String, timeoutMs: Int): JSONObject = coroutineScope {
         val conn = URL(url).openConnection() as HttpURLConnection
+        val dropOnCancel = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                conn.disconnect()
+            }
+        }
         try {
             conn.connectTimeout = timeoutMs
             conn.readTimeout = timeoutMs
             conn.setRequestProperty("User-Agent", "SukashiMapAndroid/1.0")
+            if (conn.responseCode !in 200..299) throw HttpException(conn.responseCode)
             JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        } catch (error: IOException) {
+            ensureActive() // A dropped connection is the cancellation itself, not a network failure.
+            throw error
         } finally {
-            conn.disconnect()
+            dropOnCancel.cancel()
         }
-    }.getOrNull()
+    }
 }
 
 /** Keep in sync with Web fetchDrivingRoute in web/src/lib/data.ts. */

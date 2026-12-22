@@ -2,6 +2,7 @@ package jp.nico2525.sukashimap.ui.editor
 
 import android.graphics.RectF
 import android.view.ViewGroup
+import android.util.Log
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -32,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +61,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -111,7 +114,10 @@ fun OverlayStage(vm: SukashiViewModel, state: EditorState, modifier: Modifier = 
                         val image = remember(media.staged) { media.staged.asImageBitmap() }
                         Image(image, "プレビュー画像", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
                     }
-                    is Media.Video -> VideoLayer(media, paused = state.busy != null)
+                    // The view keeps the player it was created with, so another video needs a new layer.
+                    is Media.Video -> key(media.uri) {
+                        VideoLayer(media, onError = { vm.message("この動画は再生できません（$it）") }, paused = state.busy != null)
+                    }
                 }
                 OverlayCanvas(vm, state)
             }
@@ -257,11 +263,12 @@ private fun PointerInputScope.hit(layout: OverlayLayout, p: Offset, style: Overl
 }
 
 @Composable
-private fun VideoLayer(media: Media.Video, paused: Boolean) {
+private fun VideoLayer(media: Media.Video, onError: (String) -> Unit, paused: Boolean) {
+    val latestOnError by rememberUpdatedState(onError)
     val context = LocalContext.current
     var playing by remember { mutableStateOf(true) }
     var muted by remember { mutableStateOf(true) }
-    val player = remember(media.uri) {
+    val player = remember {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(media.uri))
             repeatMode = Player.REPEAT_MODE_ONE
@@ -276,7 +283,15 @@ private fun VideoLayer(media: Media.Video, paused: Boolean) {
             playing = false
         }
     }
-    DisposableEffect(player) { onDispose { player.release() } }
+    DisposableEffect(player) {
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                Log.w("SukashiMap", "Video preview failed", error)
+                latestOnError(error.errorCodeName)
+            }
+        })
+        onDispose { player.release() }
+    }
     Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = {

@@ -60,7 +60,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import jp.nico2525.sukashimap.data.RailwayRepository
+import jp.nico2525.sukashimap.model.CLOCK
 import jp.nico2525.sukashimap.model.Coord
+import jp.nico2525.sukashimap.model.DAY
 import jp.nico2525.sukashimap.model.DateDisplay
 import jp.nico2525.sukashimap.model.End
 import jp.nico2525.sukashimap.model.Flight
@@ -83,9 +85,9 @@ import jp.nico2525.sukashimap.ui.components.SectionCard
 import jp.nico2525.sukashimap.ui.components.SegmentedRow
 import kotlinx.coroutines.launch
 import java.time.Instant
-import java.time.LocalDateTime
+import java.time.LocalDate
+import java.time.LocalTime
 import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
 
 fun modeIcon(mode: TransportMode): ImageVector = when (mode) {
     TransportMode.AIRPLANE -> Icons.Rounded.FlightTakeoff
@@ -179,12 +181,12 @@ private fun HistoryChips(recent: List<Leg>, onPick: (Leg) -> Unit) {
 @Composable
 private fun InfoDialogs(dialog: InfoDialog, draft: TransportInfo, onClose: () -> Unit, onDraft: (TransportInfo) -> Unit, onCoordinate: (Coord) -> Unit) {
     when (dialog) {
-        InfoDialog.DATE -> DateDialog(draft.taken, onClose) {
-            onDraft(draft.copy(taken = it))
+        InfoDialog.DATE -> DateDialog(draft.date, onClose) {
+            onDraft(draft.copy(date = it))
             onClose()
         }
-        InfoDialog.TIME -> TimeDialog(draft.taken, onClose) {
-            onDraft(draft.copy(taken = it))
+        InfoDialog.TIME -> TimeDialog(draft.time, onClose) {
+            onDraft(draft.copy(time = it))
             onClose()
         }
         InfoDialog.COORDINATES -> CoordinateDialog(draft.photo.coord, onClose) {
@@ -303,9 +305,9 @@ private fun DateAndPlaceSection(
         SegmentedRow(DateDisplay.entries, draft.dateDisplay, { onChange(draft.copy(dateDisplay = it)) }, { it.label })
         if (draft.dateDisplay != DateDisplay.NONE) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip({ onDialog(InfoDialog.DATE) }, draft.taken.format(DateTimeFormatter.ofPattern("yyyy/MM/dd")), Icons.Rounded.CalendarToday)
+                Chip({ onDialog(InfoDialog.DATE) }, draft.date?.format(DAY) ?: "日付が未設定", Icons.Rounded.CalendarToday)
                 if (draft.dateDisplay == DateDisplay.DATE_AND_TIME) {
-                    Chip({ onDialog(InfoDialog.TIME) }, draft.taken.format(DateTimeFormatter.ofPattern("HH:mm")), Icons.Rounded.Schedule)
+                    Chip({ onDialog(InfoDialog.TIME) }, draft.time?.format(CLOCK) ?: "時刻が未設定", Icons.Rounded.Schedule)
                 }
             }
         }
@@ -383,16 +385,13 @@ private fun ConfirmDialog(title: String, onDismiss: () -> Unit, onConfirm: () ->
 )
 
 @Composable
-private fun DateDialog(taken: LocalDateTime, onDismiss: () -> Unit, onPick: (LocalDateTime) -> Unit) {
-    val picker = rememberDatePickerState(initialSelectedDateMillis = taken.toLocalDate().atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
+private fun DateDialog(date: LocalDate?, onDismiss: () -> Unit, onPick: (LocalDate) -> Unit) {
+    val picker = rememberDatePickerState(initialSelectedDateMillis = date?.atStartOfDay()?.toInstant(ZoneOffset.UTC)?.toEpochMilli())
     DatePickerDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
             TextButton(onClick = {
-                picker.selectedDateMillis?.let { onPick(LocalDateTime.of(
-                    Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate(),
-                    taken.toLocalTime(),
-                )) } ?: onDismiss()
+                picker.selectedDateMillis?.let { onPick(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()) } ?: onDismiss()
             }, shapes = ButtonDefaults.shapes()) { Text("決定") }
         },
         dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("キャンセル") } },
@@ -400,9 +399,9 @@ private fun DateDialog(taken: LocalDateTime, onDismiss: () -> Unit, onPick: (Loc
 }
 
 @Composable
-private fun TimeDialog(taken: LocalDateTime, onDismiss: () -> Unit, onPick: (LocalDateTime) -> Unit) {
-    val picker = rememberTimePickerState(taken.hour, taken.minute, is24Hour = true)
-    ConfirmDialog("時刻を選択", onDismiss, onConfirm = { onPick(taken.withHour(picker.hour).withMinute(picker.minute)) }) { TimePicker(picker) }
+private fun TimeDialog(time: LocalTime?, onDismiss: () -> Unit, onPick: (LocalTime) -> Unit) {
+    val picker = rememberTimePickerState(time?.hour ?: 12, time?.minute ?: 0, is24Hour = true)
+    ConfirmDialog("時刻を選択", onDismiss, onConfirm = { onPick(LocalTime.of(picker.hour, picker.minute)) }) { TimePicker(picker) }
 }
 
 @Composable

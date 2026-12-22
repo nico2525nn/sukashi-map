@@ -71,6 +71,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import jp.nico2525.sukashimap.attempt
 import jp.nico2525.sukashimap.render.OverlayRenderer
 import jp.nico2525.sukashimap.ui.SukashiViewModel
 import jp.nico2525.sukashimap.ui.editor.OverlaySheets
@@ -186,7 +187,7 @@ private fun BindCamera(vm: SukashiViewModel, preview: PreviewView, capture: Imag
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             if (active) {
-                runCatching {
+                attempt("Starting the camera failed") {
                     val provider = future.get()
                     provider.unbindAll()
                     val selector = if (backLens) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
@@ -197,6 +198,7 @@ private fun BindCamera(vm: SukashiViewModel, preview: PreviewView, capture: Imag
         }, ContextCompat.getMainExecutor(context))
         onDispose {
             active = false
+            // Nothing to unbind when the provider never started; that failure was reported above.
             future.addListener({ runCatching { future.get().unbindAll() } }, ContextCompat.getMainExecutor(context))
         }
     }

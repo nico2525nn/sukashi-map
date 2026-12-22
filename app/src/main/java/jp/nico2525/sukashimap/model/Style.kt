@@ -7,6 +7,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.res.ResourcesCompat
 import jp.nico2525.sukashimap.R
+import jp.nico2525.sukashimap.attempt
 import kotlinx.serialization.Serializable
 
 private const val WHITE = 0xFFFFFFFF.toInt()
@@ -31,7 +32,7 @@ enum class OverlayFont(val displayName: String, val source: FontSource, val cove
 
     fun typeface(context: Context): Typeface = when (val s = source) {
         is FontSource.System -> Typeface.create(s.family, Typeface.BOLD)
-        is FontSource.Bundled -> runCatching { ResourcesCompat.getFont(context, s.resId) }.getOrNull()
+        is FontSource.Bundled -> attempt("Font $displayName is missing") { ResourcesCompat.getFont(context, s.resId) }.getOrNull()
             ?: Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 

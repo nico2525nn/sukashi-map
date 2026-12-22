@@ -2,11 +2,17 @@ package jp.nico2525.sukashimap
 
 import jp.nico2525.sukashimap.data.AirlineEntry
 import jp.nico2525.sukashimap.data.AirlinesCatalog
+import jp.nico2525.sukashimap.data.keepUnreadable
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import jp.nico2525.sukashimap.data.RailwayRepository
 import jp.nico2525.sukashimap.data.StyleCodec
 import jp.nico2525.sukashimap.data.shouldUsePhotoAsVia
 import jp.nico2525.sukashimap.data.simplifyRdpMeters
+import jp.nico2525.sukashimap.export.awaitWhileMoving
 import jp.nico2525.sukashimap.export.exifLocationFor
+import jp.nico2525.sukashimap.export.shrinkWarning
+import jp.nico2525.sukashimap.export.videoTakenAt
 import jp.nico2525.sukashimap.model.Coord
 import jp.nico2525.sukashimap.model.Corner
 import jp.nico2525.sukashimap.model.CropAspectPreset
@@ -37,6 +43,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.time.LocalDateTime
+import java.time.ZoneId
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -74,10 +85,15 @@ class SukashiCoreUnitTest {
 
     @Test
     fun locationAndDateTextRespectDisplayModes() {
-        val info = TransportInfo(taken = LocalDateTime.of(2026, 5, 25, 15, 40))
+        val info = TransportInfo().withTaken(LocalDateTime.of(2026, 5, 25, 15, 40))
         assertEquals("2026/05/25", info.dateText)
         assertEquals("2026/05/25 15:40", info.copy(dateDisplay = DateDisplay.DATE_AND_TIME).dateText)
         assertNull(info.copy(dateDisplay = DateDisplay.NONE).dateText)
+        assertNull(info.withTaken(null).dateText)
+        // A day the user entered alone is shown, but never completed with an invented time.
+        val dayOnly = info.copy(time = null, dateDisplay = DateDisplay.DATE_AND_TIME)
+        assertEquals("2026/05/25", dayOnly.dateText)
+        assertNull(dayOnly.taken)
         assertEquals("Osaka, Japan", info.locationText)
         val coords = info.copy(photo = info.photo.copy(display = LocationDisplay.COORDINATES))
         assertEquals("34.43420°N, 135.24400°E", coords.locationText)
@@ -182,7 +198,7 @@ class SukashiCoreUnitTest {
         val style = StyleCodec.decodeStyle(
             """{"font":"BARLOW","textScale":1.4,"mapBoxScale":0.8,"titleScale":1.2,"textCorner":"TOP_LEFT",
                "mapFreePos":{"x":0.3,"y":0.7},"mapInternalZoom":2.0,"mapInternalPanX":0.1,"textColorArgb":-16777216}""",
-        )!!
+        )
         assertEquals(OverlayFont.BARLOW, style.font)
         assertEquals(1.4f, style.text.scale, 1e-6f)
         assertEquals(Corner.TOP_LEFT, style.text.corner)
@@ -199,10 +215,60 @@ class SukashiCoreUnitTest {
     fun currentStyleRoundTripsAndLegacyPresetsMigrate() {
         val style = OverlayStyle(sizes = mapOf(TextRole.DATE to 1.5f)).withLayoutReset().copy(zoom = 3f)
         assertEquals(style, StyleCodec.decodeStyle(StyleCodec.json.encodeToString(OverlayStyle.serializer(), style)))
-        val presets = StyleCodec.decodePresets("""[{"id":"custom_1","name":"Mine","style":{"font":"DM_SANS","mapCorner":"TOP_RIGHT"}}]""")!!
+        val presets = StyleCodec.decodePresets("""[{"id":"custom_1","name":"Mine","style":{"font":"DM_SANS","mapCorner":"TOP_RIGHT"}}]""")
         assertEquals("Mine", presets.single().name)
         assertEquals(Corner.TOP_RIGHT, presets.single().style.map.corner)
         assertTrue(presets.single().isCustom)
+    }
+
+    @Test
+    fun unreadableSavedStateIsKeptBeforeItCanBeOverwritten() {
+        val presets = stringPreferencesKey("saved_style_presets")
+        val style = stringPreferencesKey("saved_overlay_style")
+        val prefs = mutablePreferencesOf(presets to "[{broken", style to """{"font":"BARLOW"}""")
+        prefs.keepUnreadable()
+        assertEquals("[{broken", prefs[stringPreferencesKey("saved_style_presets_unreadable")])
+        assertNull(prefs[stringPreferencesKey("saved_overlay_style_unreadable")])
+    }
+
+    @Test
+    fun failureReasonsTellRateLimitTimeoutAndOfflineApart() {
+        assertEquals("アクセスが集中しています", failureReason(HttpException(429)))
+        assertEquals("サーバーエラー 503", failureReason(HttpException(503)))
+        assertEquals("タイムアウト", failureReason(java.net.SocketTimeoutException()))
+        assertEquals("通信エラー", failureReason(java.net.UnknownHostException()))
+    }
+
+    @Test
+    fun videoCreationTimeIsLocalisedAndTheUnsetEpochIsUnknown() {
+        val tokyo = ZoneId.of("Asia/Tokyo")
+        assertEquals(LocalDateTime.of(2026, 3, 5, 8, 6, 7), videoTakenAt("20260304T230607.000Z", tokyo))
+        assertNull(videoTakenAt("19040101T000000.000Z", tokyo))
+    }
+
+    @Test
+    fun exportWatchdogOnlyStopsAnEncoderThatStandsStill() = runTest {
+        val slow = CompletableDeferred<Unit>()
+        var progress = 0
+        val job = launch { awaitWhileMoving(slow, stallMs = 30_000, pollMs = 500) { progress } }
+        repeat(60) { // 20 minutes, one step every 20 s
+            delay(20_000)
+            progress++
+        }
+        assertTrue(job.isActive)
+        slow.complete(Unit)
+        job.join()
+        assertFalse(job.isCancelled)
+
+        val stuck = runCatching { awaitWhileMoving(CompletableDeferred<Unit>(), stallMs = 30_000, pollMs = 500) { 0 } }
+        assertTrue(stuck.exceptionOrNull() is java.io.IOException)
+    }
+
+    @Test
+    fun aShrunkVideoIsReportedButRotationAndAlignmentAreNot() {
+        assertTrue(shrinkWarning(240 to 180, 176 to 128).orEmpty().contains("176×128"))
+        assertEquals(null, shrinkWarning(1080 to 1920, 1920 to 1080))
+        assertEquals(null, shrinkWarning(1919 to 1079, 1918 to 1078))
     }
 
     @Test

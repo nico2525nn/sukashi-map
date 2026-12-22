@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import jp.nico2525.sukashimap.attempt
 import jp.nico2525.sukashimap.model.Corner
 import jp.nico2525.sukashimap.model.ExportFormat
 import jp.nico2525.sukashimap.model.Leg
@@ -93,7 +94,7 @@ private data class LegacyStyle(
     )
 }
 
-/** JSON for persisted styles; anything without a `text` placement is the legacy flat schema. */
+/** JSON for persisted state; a style without a `text` placement is the legacy flat schema. Decoding throws on malformed input. */
 internal object StyleCodec {
     val json = Json {
         ignoreUnknownKeys = true
@@ -107,18 +108,18 @@ internal object StyleCodec {
             json.decodeFromJsonElement(OverlayStyle.serializer(), element)
         }
 
-    fun decodeStyle(text: String): OverlayStyle? = runCatching { style(json.parseToJsonElement(text)) }.getOrNull()
+    fun decodeSettings(text: String): Settings = json.decodeFromString(Settings.serializer(), text)
 
-    fun decodePresets(text: String): List<StylePreset>? = runCatching {
-        json.parseToJsonElement(text).jsonArray.map { element ->
-            val obj = element.jsonObject
-            StylePreset(obj.getValue("id").jsonPrimitive.content, obj.getValue("name").jsonPrimitive.content, style(obj.getValue("style")))
-        }
-    }.getOrNull()
+    fun decodeStyle(text: String): OverlayStyle = style(json.parseToJsonElement(text))
+
+    fun decodePresets(text: String): List<StylePreset> = json.parseToJsonElement(text).jsonArray.map { element ->
+        val obj = element.jsonObject
+        StylePreset(obj.getValue("id").jsonPrimitive.content, obj.getValue("name").jsonPrimitive.content, style(obj.getValue("style")))
+    }
 
     fun encodePresets(presets: List<StylePreset>) = json.encodeToString(ListSerializer(StylePreset.serializer()), presets)
 
-    fun decodeHistory(text: String): List<Leg>? = runCatching { json.decodeFromString(ListSerializer(Leg.serializer()), text) }.getOrNull()
+    fun decodeHistory(text: String): List<Leg> = json.decodeFromString(ListSerializer(Leg.serializer()), text)
 
     fun encodeHistory(history: List<Leg>) = json.encodeToString(ListSerializer(Leg.serializer()), history)
 
@@ -128,15 +129,28 @@ internal object StyleCodec {
             .groupBy { it.mode }.values.flatMap { it.take(5) }
 }
 
+private val SETTINGS = stringPreferencesKey("settings_v2")
+private val STYLE = stringPreferencesKey("saved_overlay_style")
+private val PRESETS = stringPreferencesKey("saved_style_presets")
+private val HISTORY = stringPreferencesKey("history_v2")
+
+private val DECODERS: Map<Preferences.Key<String>, (String) -> Any> = mapOf(
+    SETTINGS to StyleCodec::decodeSettings,
+    STYLE to StyleCodec::decodeStyle,
+    PRESETS to StyleCodec::decodePresets,
+    HISTORY to StyleCodec::decodeHistory,
+)
+
+/** Unreadable values fall back to defaults, and the next write would erase them for good; keep the original text. */
+internal fun MutablePreferences.keepUnreadable() = DECODERS.forEach { (key, decode) ->
+    val raw = this[key] ?: return@forEach
+    if (runCatching { decode(raw) }.isFailure) this[stringPreferencesKey("${key.name}_unreadable")] = raw
+}
+
 class PreferencesRepository(context: Context) {
     private val store = context.store
 
     private companion object {
-        val SETTINGS = stringPreferencesKey("settings_v2")
-        val STYLE = stringPreferencesKey("saved_overlay_style")
-        val PRESETS = stringPreferencesKey("saved_style_presets")
-        val HISTORY = stringPreferencesKey("history_v2")
-
         /** Pre-v0.4 keys: settings are migrated, the flat TransportInfo history is dropped. */
         val LEGACY_HISTORY = stringPreferencesKey("recent_transport_history")
         val LEGACY_THEME = stringPreferencesKey("theme_mode")
@@ -146,8 +160,11 @@ class PreferencesRepository(context: Context) {
         val LEGACY_FORMAT = stringPreferencesKey("default_export_format")
     }
 
+    private fun <T> Preferences.read(key: Preferences.Key<String>, decode: (String) -> T): T? =
+        this[key]?.let { raw -> attempt("Saved ${key.name} is unreadable") { decode(raw) }.getOrNull() }
+
     private fun Preferences.settings(): Settings =
-        this[SETTINGS]?.let { runCatching { StyleCodec.json.decodeFromString(Settings.serializer(), it) }.getOrNull() } ?: Settings(
+        read(SETTINGS, StyleCodec::decodeSettings) ?: Settings(
             themeMode = ThemeMode.entries.firstOrNull { it.name == this[LEGACY_THEME] } ?: ThemeMode.SYSTEM,
             dynamicColor = this[LEGACY_DYNAMIC] ?: true,
             autoLocation = this[LEGACY_LOCATION] ?: true,
@@ -155,16 +172,19 @@ class PreferencesRepository(context: Context) {
             exportFormat = ExportFormat.entries.firstOrNull { it.name == this[LEGACY_FORMAT] } ?: ExportFormat.JPEG_95,
         )
 
-    private fun Preferences.presets() = this[PRESETS]?.let(StyleCodec::decodePresets)?.ifEmpty { null } ?: DEFAULT_PRESETS
+    private fun Preferences.presets() = read(PRESETS, StyleCodec::decodePresets)?.ifEmpty { null } ?: DEFAULT_PRESETS
 
-    private fun Preferences.history() = this[HISTORY]?.let(StyleCodec::decodeHistory).orEmpty()
+    private fun Preferences.history() = read(HISTORY, StyleCodec::decodeHistory).orEmpty()
 
     val state: Flow<UserPrefs> = store.data.map { prefs ->
-        UserPrefs(prefs.settings(), prefs[STYLE]?.let(StyleCodec::decodeStyle) ?: OverlayStyle(), prefs.presets(), prefs.history())
+        UserPrefs(prefs.settings(), prefs.read(STYLE, StyleCodec::decodeStyle) ?: OverlayStyle(), prefs.presets(), prefs.history())
     }
 
     private suspend fun edit(block: (MutablePreferences) -> Unit) {
-        store.edit(block)
+        store.edit {
+            it.keepUnreadable()
+            block(it)
+        }
     }
 
     suspend fun updateSettings(transform: (Settings) -> Settings) = edit {

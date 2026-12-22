@@ -2,16 +2,14 @@ package jp.nico2525.sukashimap.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
 enum class TransportMode(val label: String) { AIRPLANE("フライト"), TRAIN("鉄道"), OTHER("移動"), SPOT("スポット") }
 
-enum class DateDisplay(val label: String, val pattern: String?) {
-    DATE_ONLY("日付のみ", "yyyy/MM/dd"),
-    DATE_AND_TIME("日時", "yyyy/MM/dd HH:mm"),
-    NONE("非表示", null),
-}
+enum class DateDisplay(val label: String) { DATE_ONLY("日付のみ"), DATE_AND_TIME("日時"), NONE("非表示") }
 
 enum class LocationDisplay(val label: String) { NAME("地名"), COORDINATES("緯度・経度"), NONE("非表示") }
 
@@ -84,6 +82,9 @@ data class Photo(
     val display: LocationDisplay = LocationDisplay.NAME,
 )
 
+val DAY: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd")
+val CLOCK: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+
 data class TransportInfo(
     val mode: TransportMode = TransportMode.AIRPLANE,
     val flight: Flight = Flight(
@@ -105,7 +106,9 @@ data class TransportInfo(
     /** Resolved ground track (rail geometry or driving route) for TRAIN / OTHER. */
     val track: List<List<Coord>> = emptyList(),
     val photo: Photo = Photo(Coord(135.2440, 34.4342), "Osaka, Japan", "JP"),
-    val taken: LocalDateTime = LocalDateTime.of(2026, 5, 25, 15, 40),
+    /** Capture date and time; null when the media does not record them, never filled in with a guess. */
+    val date: LocalDate? = LocalDate.of(2026, 5, 25),
+    val time: LocalTime? = LocalTime.of(15, 40),
     val dateDisplay: DateDisplay = DateDisplay.DATE_ONLY,
 ) {
     val leg: Leg
@@ -136,7 +139,16 @@ data class TransportInfo(
     /** Coordinates that decide which map datasets are needed (anchors only, never route vertices). */
     val anchors: List<Coord> get() = listOfNotNull(journey?.from?.coord, journey?.to?.coord, photo.coord)
 
-    val dateText: String? get() = dateDisplay.pattern?.let { taken.format(DateTimeFormatter.ofPattern(it)) }
+    fun withTaken(taken: LocalDateTime?) = copy(date = taken?.toLocalDate(), time = taken?.toLocalTime())
+
+    /** The full capture time for file metadata; null while either half is unknown. */
+    val taken: LocalDateTime? get() = time?.let { date?.atTime(it) }
+
+    val dateText: String?
+        get() {
+            val day = date?.takeIf { dateDisplay != DateDisplay.NONE }?.format(DAY) ?: return null
+            return listOfNotNull(day, time?.takeIf { dateDisplay == DateDisplay.DATE_AND_TIME }?.format(CLOCK)).joinToString(" ")
+        }
 
     /** Location label; COORDINATES never falls back to a (possibly stale) place name. */
     val locationText: String?

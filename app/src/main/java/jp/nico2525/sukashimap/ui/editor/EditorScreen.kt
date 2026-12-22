@@ -53,6 +53,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
@@ -80,6 +82,7 @@ import jp.nico2525.sukashimap.data.UserPrefs
 import jp.nico2525.sukashimap.model.ExportFormat
 import jp.nico2525.sukashimap.model.Spot
 import jp.nico2525.sukashimap.model.summary
+import jp.nico2525.sukashimap.ui.Busy
 import jp.nico2525.sukashimap.ui.EditorState
 import jp.nico2525.sukashimap.ui.Media
 import jp.nico2525.sukashimap.ui.SukashiViewModel
@@ -96,7 +99,8 @@ fun EditorScreen(vm: SukashiViewModel, snackbar: SnackbarHostState, onOpenCamera
     val pickMedia = rememberMediaPicker(vm)
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-        snackbarHost = { SnackbarHost(snackbar) },
+        // Above the toolbar, so a message never covers the save button.
+        snackbarHost = { SnackbarHost(snackbar, Modifier.padding(bottom = if (state.media == null) 0.dp else 104.dp)) },
         topBar = { EditorTopBar(vm, state, pickMedia, onOpenCamera, onSettings = { sheet = Sheet.SETTINGS }) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
@@ -113,7 +117,7 @@ fun EditorScreen(vm: SukashiViewModel, snackbar: SnackbarHostState, onOpenCamera
                 }
                 Toolbar(vm, isVideo = state.media is Media.Video, onSheet = { sheet = it }, modifier = Modifier.align(Alignment.BottomCenter))
             }
-            state.busy?.let { BusyOverlay(it.message) }
+            state.busy?.let { BusyOverlay(it, onCancel = vm::cancelExport) }
         }
     }
     OverlaySheets(vm, state, prefs, sheet, onClose = { sheet = null }, styleMax) { styleHeight = it }
@@ -176,8 +180,9 @@ private fun RouteChip(state: EditorState, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BusyOverlay(message: String) {
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
+private fun BusyOverlay(busy: Busy, onCancel: () -> Unit) {
+    // Once the screen turns off, Android freezes the app and a long export with it.
+    Box(Modifier.keepScreenOn().fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
         Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
             Column(
                 Modifier.padding(horizontal = 32.dp, vertical = 24.dp),
@@ -185,7 +190,13 @@ private fun BusyOverlay(message: String) {
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 ContainedLoadingIndicator()
+                val message = when (busy) {
+                    Busy.Loading -> "読み込み中…"
+                    Busy.SavingImage -> "画像を保存中…"
+                    is Busy.SavingVideo -> "動画を書き出し中… ${busy.percent}%"
+                }
                 Text(message, style = MaterialTheme.typography.bodyMediumEmphasized)
+                if (busy is Busy.SavingVideo && busy.percent < 100) TextButton(onCancel) { Text("キャンセル") }
             }
         }
     }

@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import jp.nico2525.sukashimap.attempt
 import jp.nico2525.sukashimap.data.AirlineEntry
 import jp.nico2525.sukashimap.data.AirportRepository
 import jp.nico2525.sukashimap.data.MapVectorRepository
@@ -20,8 +21,10 @@ import jp.nico2525.sukashimap.data.UserPrefs
 import jp.nico2525.sukashimap.data.tsv
 import jp.nico2525.sukashimap.export.MediaIo
 import jp.nico2525.sukashimap.export.MediaMeta
+import jp.nico2525.sukashimap.failureReason
 import jp.nico2525.sukashimap.model.Coord
 import jp.nico2525.sukashimap.model.CropFrameSettings
+import jp.nico2525.sukashimap.model.DateDisplay
 import jp.nico2525.sukashimap.model.ExportFormat
 import jp.nico2525.sukashimap.model.Flight
 import jp.nico2525.sukashimap.model.OverlayStyle
@@ -34,7 +37,6 @@ import jp.nico2525.sukashimap.render.MapSlice
 import jp.nico2525.sukashimap.render.prepareMapSlice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -70,7 +72,18 @@ sealed interface Media {
     data class Video(override val uri: Uri, override val width: Int, override val height: Int) : Media
 }
 
-enum class Busy(val message: String) { LOADING("読み込み中…"), SAVING_IMAGE("画像を保存中…"), SAVING_VIDEO("動画を書き出し中…") }
+sealed interface Busy {
+    data object Loading : Busy
+    data object SavingImage : Busy
+
+    /** At 100 the encoder is done and the file is being published, which can no longer be cancelled. */
+    data class SavingVideo(val percent: Int) : Busy
+}
+
+/** A snackbar; [action] adds a button to it. */
+data class Message(val text: String, val action: MessageAction? = null)
+
+enum class MessageAction(val label: String) { PICK_WITH_LOCATION("ファイルから選ぶ") }
 
 data class EditorState(
     val media: Media? = null,
@@ -97,7 +110,7 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
 
     /** Style shown while a slider is held; read only while drawing, so sliding never recomposes the editor. */
     var preview by mutableStateOf<OverlayStyle?>(null)
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _messages = MutableSharedFlow<Message>(extraBufferCapacity = 4)
     val messages = _messages.asSharedFlow()
 
     // One job per concern: starting a new one cancels the stale one, so no revision counters are needed.
@@ -106,6 +119,7 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
     private var geoJob: Job? = null
     private var cropJob: Job? = null
     private var styleJob: Job? = null
+    private var exportJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -118,8 +132,8 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun message(text: String) {
-        _messages.tryEmit(text)
+    fun message(text: String, action: MessageAction? = null) {
+        _messages.tryEmit(Message(text, action))
     }
 
     /**
@@ -129,17 +143,18 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
     fun openMedia(uri: Uri, fromCamera: Boolean = false, onReady: () -> Unit = {}) {
         listOf(mediaJob, infoJob, geoJob, cropJob).forEach { it?.cancel() }
         mediaJob = viewModelScope.launch {
-            _state.update { it.copy(busy = Busy.LOADING, routing = false) }
-            val loaded = load(uri)
+            _state.update { it.copy(busy = Busy.Loading, routing = false) }
+            val loaded = attempt("Opening media failed") { load(uri) }.getOrNull()
             if (loaded == null) {
                 _state.update { it.copy(busy = null) }
-                message("写真を読み込めませんでした")
+                message("写真・動画を読み込めませんでした")
                 return@launch
             }
             val (media, meta) = loaded
-            val coord = meta.coord ?: if (fromCamera && prefsState.value.settings.autoLocation) lastKnownLocation() else null
-            val info = _state.value.info.copy(taken = meta.taken ?: LocalDateTime.now().truncatedTo(ChronoUnit.MINUTES))
-                .withPhoto(coord, "")
+            val coord = meta?.coord ?: if (fromCamera && prefsState.value.settings.autoLocation) cameraLocation() else null
+            val taken = meta?.taken ?: if (fromCamera) LocalDateTime.now().truncatedTo(ChronoUnit.MINUTES) else null
+            val info = _state.value.info.withTaken(taken).withPhoto(coord, "")
+            noticeMissing(uri, meta, info)
             _state.update { it.copy(media = media, info = info, crop = CropFrameSettings(), busy = null) }
             onReady()
             applyInfo(info, record = false)
@@ -147,13 +162,29 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun load(uri: Uri): Pair<Media, MediaMeta>? = withContext(Dispatchers.Default) {
+    /** Says which capture details could not be read and what to do about it. */
+    private fun noticeMissing(uri: Uri, meta: MediaMeta?, info: TransportInfo) {
+        if (meta == null) {
+            message("撮影日時と位置情報を読み取れませんでした")
+        } else if (info.taken == null && info.dateDisplay != DateDisplay.NONE) {
+            message("撮影日時の記録がないため、日付は表示しません。透かし情報で設定できます")
+        }
+        if (info.photo.coord == null && MediaIo.pickerHidesLocation(uri)) {
+            message("この端末の写真選択では撮影地を読み取れません", MessageAction.PICK_WITH_LOCATION)
+        }
+    }
+
+    private suspend fun cameraLocation(): Coord? =
+        lastKnownLocation().also { if (it == null) message("現在地を取得できなかったため、撮影地は未設定です") }
+
+    /** The media and its metadata, the latter null when unreadable. Throws when the media itself cannot be decoded. */
+    private suspend fun load(uri: Uri): Pair<Media, MediaMeta?> = withContext(Dispatchers.Default) {
         if (MediaIo.isVideo(context, uri)) {
             MediaIo.readVideo(context, uri).let { Media.Video(uri, it.width, it.height) to it.meta }
         } else {
             coroutineScope {
                 val meta = async { MediaIo.readPhotoMeta(context, uri) }
-                val preview = MediaIo.decode(context, uri, PREVIEW_EDGE) ?: return@coroutineScope null
+                val preview = MediaIo.decode(context, uri, PREVIEW_EDGE)
                 Media.Photo(uri, preview, preview, MediaIo.thumbnail(preview, THUMB_EDGE)) to meta.await()
             }
         }
@@ -177,10 +208,26 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
         infoJob?.cancel()
         infoJob = viewModelScope.launch {
             refreshSlice()
-            val (track, train) = resolveTrack(info)
+            val resolved = attempt("Resolving the route failed") { resolveTrack(info) }
+            val (track, train) = resolved.getOrDefault(emptyList<List<Coord>>() to null)
             _state.update { s -> s.copy(info = s.info.copy(track = track, train = train ?: s.info.train), routing = false) }
+            straightLineNotice(info, resolved.map { it.first })?.let(::message)
             if (record) prefs.recordHistory(_state.value.info.leg)
         }
+    }
+
+    /** Tells why a ground leg with two known ends is drawn as a straight line; null when it is not. */
+    private fun straightLineNotice(info: TransportInfo, track: Result<List<List<Coord>>>): String? {
+        val (from, to) = when (val leg = info.leg) {
+            is Train -> leg.from to leg.to
+            is Road -> leg.from to leg.to
+            is Flight, is Spot -> return null
+        }
+        if (from.coord == null || to.coord == null) return null
+        return track.fold(
+            { if (it.isEmpty()) "経路が見つかりませんでした。直線で表示します" else null },
+            { "経路を取得できませんでした（${failureReason(it)}）。直線で表示します" },
+        )
     }
 
     private suspend fun refreshSlice() {
@@ -241,28 +288,32 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
         val settings = prefsState.value.settings
         val fmt = format ?: settings.exportFormat
         val video = media is Media.Video
-        viewModelScope.launch {
-            _state.update { it.copy(busy = if (video) Busy.SAVING_VIDEO else Busy.SAVING_IMAGE) }
-            val result = runCatching {
-                val job = MediaIo.Job(s.info, s.style, s.crop, s.slice, settings.preserveHdr)
-                when (media) {
-                    is Media.Photo -> MediaIo.exportPhoto(context, media.uri, job, fmt)
-                    is Media.Video -> MediaIo.exportVideo(context, media.uri, job)
+        exportJob = viewModelScope.launch {
+            val result = try {
+                _state.update { it.copy(busy = if (video) Busy.SavingVideo(0) else Busy.SavingImage) }
+                attempt("Export failed") {
+                    val job = MediaIo.Job(s.info, s.style, s.crop, s.slice, settings.preserveHdr)
+                    when (media) {
+                        is Media.Photo -> MediaIo.exportPhoto(context, media.uri, job, fmt)
+                        is Media.Video -> MediaIo.exportVideo(context, media.uri, job) { percent ->
+                            _state.update { it.copy(busy = Busy.SavingVideo(percent)) }
+                        }
+                    }
                 }
+            } finally {
+                _state.update { it.copy(busy = null) }
             }
-            _state.update { it.copy(busy = null) }
-            val saved = result.getOrNull()
-            when {
-                result.exceptionOrNull() is TimeoutCancellationException -> message("動画の書き出しがタイムアウトしました")
-                result.isFailure -> message("書き出しエラー: ${result.exceptionOrNull()?.localizedMessage ?: "不明なエラー"}")
-                saved == null -> message("保存に失敗しました")
-                else -> {
-                    prefs.recordHistory(s.info.leg)
-                    message(if (video) "Movies/SukashiMap に保存しました" else "Pictures/SukashiMap に保存しました")
-                    if (share) MediaIo.share(context, saved, if (video) "video/mp4" else fmt.mimeType)
-                }
-            }
+            result.onSuccess { saved ->
+                prefs.recordHistory(s.info.leg)
+                message("${if (video) "Movies" else "Pictures"}/SukashiMap に保存しました" + saved.warning?.let { "（$it）" }.orEmpty())
+                if (share) MediaIo.share(context, saved.uri, if (video) "video/mp4" else fmt.mimeType)
+            }.onFailure { message("書き出しエラー: ${it.localizedMessage ?: "不明なエラー"}") }
         }
+    }
+
+    fun cancelExport() {
+        exportJob?.cancel()
+        message("書き出しをキャンセルしました")
     }
 
     fun updateSettings(transform: (Settings) -> Settings) {
@@ -290,7 +341,7 @@ class SukashiViewModel(application: Application) : AndroidViewModel(application)
     /** Last known device position; callers must hold a location permission. */
     @SuppressLint("MissingPermission")
     suspend fun lastKnownLocation(): Coord? = withContext(Dispatchers.IO) {
-        runCatching {
+        attempt("Reading the device location failed") {
             val lm = context.getSystemService(LocationManager::class.java)
             lm.getProviders(true).mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time }?.let { Coord(it.longitude, it.latitude) }
         }.getOrNull()
