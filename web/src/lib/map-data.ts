@@ -100,7 +100,10 @@ export async function ensureMapDatasetsFor(points: Coord[]): Promise<MapDatasets
           loadRings('japan_coastline_highres'),
           loadRings('japan_prefectures'),
           // Lakes are decorative; a missing lake file must not hide the whole map.
-          loadRings('japan_waterbodies').catch((): Ring[] => []),
+          loadRings('japan_waterbodies').catch((err: unknown): Ring[] => {
+            console.error(err)
+            return []
+          }),
         ])
       : null,
     us ? loadRings('us_states') : null,

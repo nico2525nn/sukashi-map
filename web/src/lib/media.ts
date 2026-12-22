@@ -58,7 +58,11 @@ function videoSize(url: string): Promise<[number, number]> {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     video.preload = 'metadata'
-    video.onloadedmetadata = () => resolve([video.videoWidth, video.videoHeight])
+    video.onloadedmetadata = () => {
+      // An undecodable video track (e.g. HEVC in some browsers) still loads its audio, with a 0×0 picture.
+      if (video.videoWidth && video.videoHeight) resolve([video.videoWidth, video.videoHeight])
+      else reject(new Error('動画の映像を読み取れませんでした（未対応の形式の可能性があります）'))
+    }
     video.onerror = () => reject(new Error('動画を読み込めませんでした'))
     video.src = url
   })

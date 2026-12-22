@@ -12,24 +12,15 @@ import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { useDialogFocusReturn } from '@/hooks/use-dialog-focus'
 import { useIsMobile } from '@/hooks/use-media-query'
-import {
-  fetchDrivingRoute,
-  findAirportByIata,
-  reverseGeocode,
-  searchAirlines,
-  searchAirports,
-  searchPlaces,
-  searchRailLines,
-  searchStations,
-  type PlaceCandidate,
-} from '@/lib/data'
+import { fetchDrivingRoute, reverseGeocode } from '@/lib/data'
+import { failureReason } from '@/lib/errors'
 import { formatLatLon, parseDegrees } from '@/lib/geo'
-import { currentPosition } from '@/lib/open-media'
+import { patch, SEARCHES, withPhoto, type RouteKey, type SearchKey, type SearchResult, type SearchSpec } from '@/lib/info-search'
+import { currentPosition, reportGeocodeFailure } from '@/lib/open-media'
 import { loadTrainRoute } from '@/lib/rail-geometry'
 import { useAppStore } from '@/store/app-store'
 import { useUiStore } from '@/store/ui-store'
 import {
-  EMPTY_PLACE,
   MODE_LABELS,
   summaryLabel,
   type Coord,
@@ -38,147 +29,20 @@ import {
   type TransportMode,
 } from '@/types'
 
-type RouteKey = 'flight' | 'train' | 'road'
-type End = 'from' | 'to'
-
-function patch<K extends RouteKey>(info: TransportInfo, key: K, change: Partial<TransportInfo[K]>): TransportInfo {
-  return { ...info, [key]: { ...info[key], ...change } }
-}
-
-const withPhoto = (info: TransportInfo, coord: Coord | null, name: string): TransportInfo => ({ ...info, photo: { ...info.photo, coord, name } })
-
-// ---------------------------------------------------------------------------
-// Search: every picker lists options that know how to apply themselves.
-
-interface Option {
-  key: string
-  title: string
-  subtitle: string
-  apply: (info: TransportInfo) => TransportInfo
-}
-
-interface SearchSpec {
-  title: string
-  run: (query: string, info: TransportInfo) => Promise<Option[]>
-  /** Accepts the typed text as-is; absent when a coordinate is required. */
-  freeText?: (text: string, info: TransportInfo) => Promise<TransportInfo>
-}
-
-const placeOption = (p: PlaceCandidate, apply: (place: Place) => (i: TransportInfo) => TransportInfo): Option => ({
-  key: `${p.name}:${p.coord.lat}:${p.coord.lon}`,
-  title: p.name,
-  subtitle: [p.subtitle, formatLatLon(p.coord, 4)].filter(Boolean).join(' · '),
-  apply: apply({ name: p.name, code: '', coord: p.coord }),
-})
-
-const named = (key: RouteKey, end: End) => async (text: string, info: TransportInfo) => patch(info, key, { [end]: { ...EMPTY_PLACE, name: text } })
-
-function airportSearch(end: End): SearchSpec {
-  const set = (place: Place) => (i: TransportInfo) => patch(i, 'flight', { [end]: place })
-  return {
-    title: end === 'from' ? '出発空港を検索' : '到着空港を検索',
-    run: async (q) =>
-      (await searchAirports(q)).map((a) => ({
-        key: `${a.iata}-${a.icao}`,
-        title: `${a.iata} — ${a.name}`,
-        subtitle: `${a.city}, ${a.country}`,
-        apply: set({ name: a.name, code: a.iata, coord: { lat: a.lat, lon: a.lon } }),
-      })),
-    freeText: async (text, info) => {
-      const found = await findAirportByIata(text)
-      const place = found ? { name: found.name, code: found.iata, coord: { lat: found.lat, lon: found.lon } } : { ...EMPTY_PLACE, code: text.toUpperCase() }
-      return set(place)(info)
-    },
-  }
-}
-
-/** Stations of the chosen line, plus geocoded places for trains outside the database. */
-function stationSearch(end: End): SearchSpec {
-  const set = (place: Place) => (i: TransportInfo) => patch(i, 'train', { [end]: place })
-  return {
-    title: end === 'from' ? '出発駅を検索' : '到着駅を検索',
-    run: async (q, info) => {
-      const stations = (await searchStations(q, info.train.line, info.train.company)).map((s, n) => ({
-        key: `${s.name}-${s.line}-${n}`,
-        title: s.name,
-        subtitle: `${s.company} · ${s.line}`,
-        apply: (i: TransportInfo) =>
-          patch(set({ name: s.name, code: s.code, coord: { lat: s.lat, lon: s.lon } })(i), 'train', {
-            line: i.train.line || s.line,
-            company: s.company,
-          }),
-      }))
-      const places = q.trim() ? (await searchPlaces(q, info.photo.coord)).map((p) => placeOption(p, set)) : []
-      return [...stations, ...places]
-    },
-    freeText: named('train', end),
-  }
-}
-
-function placeSearch(end: End): SearchSpec {
-  return {
-    title: end === 'from' ? '出発地を検索' : '目的地を検索',
-    run: async (q, info) => (await searchPlaces(q, info.photo.coord)).map((p) => placeOption(p, (place) => (i) => patch(i, 'road', { [end]: place }))),
-    freeText: named('road', end),
-  }
-}
-
-const SEARCHES = {
-  'flight.from': airportSearch('from'),
-  'flight.to': airportSearch('to'),
-  'train.from': stationSearch('from'),
-  'train.to': stationSearch('to'),
-  'road.from': placeSearch('from'),
-  'road.to': placeSearch('to'),
-  airline: {
-    title: '航空会社を選択',
-    run: async (q) =>
-      (await searchAirlines(q)).map((a) => ({
-        key: a.code,
-        title: a.code,
-        subtitle: `${a.shortName} · ${a.fullName}`,
-        apply: (i) => patch(i, 'flight', { airline: a.code, airlineName: a.fullName }),
-      })),
-    freeText: async (text, info) => patch(info, 'flight', { airline: text.toUpperCase(), airlineName: text }),
-  },
-  line: {
-    title: '路線を検索',
-    run: async (q) =>
-      (await searchRailLines(q)).map((l) => ({
-        key: `${l.line}-${l.company}`,
-        title: l.line,
-        subtitle: l.company,
-        apply: (i) => {
-          const same = i.train.line === l.line && i.train.company === l.company
-          return patch(i, 'train', { line: l.line, company: l.company, ...(same ? {} : { from: EMPTY_PLACE, to: EMPTY_PLACE }) })
-        },
-      })),
-    freeText: async (text, info) => patch(info, 'train', { line: text, company: '' }),
-  },
-  photo: {
-    title: '撮影地を検索',
-    run: async (q, info) =>
-      (await searchPlaces(q, info.photo.coord)).map((p) => ({
-        ...placeOption(p, () => (i) => i),
-        apply: (i: TransportInfo) => withPhoto(i, p.coord, p.subtitle ? `${p.name}, ${p.subtitle}` : p.name),
-      })),
-  },
-} satisfies Record<string, SearchSpec>
-type SearchKey = keyof typeof SEARCHES
-
 /** Resolves the drawn track; returns a notice when it had to fall back to a straight line. */
 async function withRoute(info: TransportInfo): Promise<[TransportInfo, string | null]> {
-  const { from, to } = info.mode === 'TRAIN' ? info.train : info.road
+  const isTrain = info.mode === 'TRAIN'
+  const { from, to } = isTrain ? info.train : info.road
   if (info.mode === 'AIRPLANE' || info.mode === 'SPOT' || !from.coord || !to.coord) return [{ ...info, route: [] }, null]
-  const route =
-    info.mode === 'TRAIN'
-      ? await loadTrainRoute(info.train).catch(() => [])
-      : await fetchDrivingRoute(from.coord, to.coord, info.photo.coord)
-  const notice = info.mode === 'TRAIN' ? '鉄道形状を取得できませんでした。直線で表示します' : '道路経路を取得できませんでした。直線で表示します'
-  return [{ ...info, route }, route.length ? null : notice]
+  const subject = isTrain ? '線路の形状' : '道路経路'
+  try {
+    const route = isTrain ? await loadTrainRoute(info.train) : await fetchDrivingRoute(from.coord, to.coord, info.photo.coord)
+    return [{ ...info, route }, route.length ? null : `${subject}が見つかりませんでした。直線で表示します`]
+  } catch (err) {
+    console.error(err)
+    return [{ ...info, route: [] }, `${subject}を取得できませんでした（${failureReason(err)}）。直線で表示します`]
+  }
 }
-
-// ---------------------------------------------------------------------------
 
 export function InfoSheet() {
   const open = useUiStore((s) => s.sheet === 'info')
@@ -226,9 +90,14 @@ export function InfoSheet() {
   function locate(coord: Coord) {
     edit((d) => withPhoto(d, coord, formatLatLon(coord)))
     const mine = generation.current
-    void reverseGeocode(coord).then((name) => {
-      if (mine === generation.current) setDraft((d) => withPhoto(d, coord, name))
-    })
+    reverseGeocode(coord).then(
+      (name) => {
+        if (mine === generation.current) setDraft((d) => withPhoto(d, coord, name))
+      },
+      (err: unknown) => {
+        if (mine === generation.current) reportGeocodeFailure(err)
+      },
+    )
   }
 
   async function apply() {
@@ -245,14 +114,15 @@ export function InfoSheet() {
 
   async function locateHere() {
     setBusy('locate')
-    const coord = await currentPosition()
-    setBusy(null)
-    if (!coord) {
-      toast.error('現在地を取得できませんでした。座標を手入力してください')
-      return
+    try {
+      locate(await currentPosition())
+      toast.success('現在地を撮影地に設定しました')
+    } catch (err) {
+      console.error(err)
+      toast.error(`${err instanceof Error ? err.message : ''}。座標を手入力してください`)
+    } finally {
+      setBusy(null)
     }
-    locate(coord)
-    toast.success('現在地を撮影地に設定しました')
   }
 
   const photo = draft.photo
@@ -520,7 +390,7 @@ function SearchDialog({
 }) {
   const isMobile = useIsMobile()
   const [query, setQuery] = useState('')
-  const [results, setResults] = useState<{ kind: 'loading' } | { kind: 'error' } | { kind: 'done'; options: Option[] }>({ kind: 'loading' })
+  const [results, setResults] = useState<{ kind: 'loading' } | { kind: 'error' } | ({ kind: 'done' } & SearchResult)>({ kind: 'loading' })
 
   useEffect(() => setQuery(''), [spec])
 
@@ -530,8 +400,8 @@ function SearchDialog({
     setResults({ kind: 'loading' })
     const timer = setTimeout(() => {
       spec.run(query, info).then(
-        (options) => {
-          if (live) setResults({ kind: 'done', options })
+        (result) => {
+          if (live) setResults({ kind: 'done', ...result })
         },
         (err: unknown) => {
           console.error(err)
@@ -548,7 +418,14 @@ function SearchDialog({
   const trimmed = query.trim()
   const freeText = spec?.freeText
   const submitFreeText = () => {
-    if (freeText && trimmed) void freeText(trimmed, info).then((next) => onPick(() => next))
+    if (!freeText || !trimmed) return
+    freeText(trimmed, info).then(
+      (next) => onPick(() => next),
+      (err: unknown) => {
+        console.error(err)
+        setResults({ kind: 'error' })
+      },
+    )
   }
 
   return (
@@ -601,6 +478,11 @@ function SearchDialog({
               </div>
             )}
             {results.kind === 'error' && <p role="alert" className="px-3 py-4 text-center text-sm text-destructive">検索に失敗しました。通信状態を確認して再度お試しください。</p>}
+            {results.kind === 'done' && results.failure && (
+              <p role="alert" className="px-3 py-2 text-xs text-destructive">
+                オンライン検索に失敗しました（{results.failure}）。内蔵データの候補だけを表示しています。
+              </p>
+            )}
             {results.kind === 'done' &&
               results.options.map((option) => (
                 <button key={option.key} type="button" className="flex w-full flex-col rounded-xl px-3 py-2 text-left hover:bg-muted" onClick={() => onPick(option.apply)}>
@@ -608,7 +490,7 @@ function SearchDialog({
                   <span className="text-xs text-muted-foreground">{option.subtitle}</span>
                 </button>
               ))}
-            {results.kind === 'done' && !results.options.length && (
+            {results.kind === 'done' && !results.failure && !results.options.length && (
               <p className="px-3 py-8 text-center text-sm text-muted-foreground">候補が見つかりません。別のキーワードで検索してください。</p>
             )}
           </div>

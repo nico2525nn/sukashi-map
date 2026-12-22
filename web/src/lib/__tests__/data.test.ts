@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchDrivingRoute, searchStations } from '@/lib/data'
+import { fetchDrivingRoute, reverseGeocode, searchPlaces, searchStations } from '@/lib/data'
+import { failureReason } from '@/lib/errors'
 
 const dep = { lat: 35.681, lon: 139.767 }
 const dest = { lat: 34.694, lon: 135.502 }
@@ -15,8 +16,12 @@ function mockRouteFetch() {
   return fetchMock
 }
 
+const status = (code: number) => vi.fn().mockResolvedValue({ ok: false, status: code, json: async () => ({}) })
+const offline = () => vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))
+
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 describe('searchStations company filter', () => {
@@ -62,5 +67,37 @@ describe('fetchDrivingRoute photo waypoint', () => {
     fetchMock.mockClear()
     await fetchDrivingRoute(dep, dest, far)
     expect(decodeURIComponent(String(fetchMock.mock.calls[0]?.[0]))).not.toContain(`${far.lon},${far.lat}`)
+  })
+})
+
+describe('request failures are not disguised as empty data', () => {
+  it('keeps curated places but reports why the online search is missing', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.stubGlobal('fetch', offline())
+    expect(await searchPlaces('鎌倉', null)).toMatchObject({ places: [{ name: '鎌倉' }], failure: '通信エラー' })
+    vi.stubGlobal('fetch', status(429))
+    expect(await searchPlaces('存在しない場所', null)).toEqual({ places: [], failure: 'アクセスが集中しています' })
+    expect(log).toHaveBeenCalledTimes(2)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ features: [] }) }))
+    expect(await searchPlaces('存在しない場所', null)).toEqual({ places: [], failure: null })
+  })
+
+  it('rejects when routing fails, but treats an unroutable pair as no route', async () => {
+    vi.stubGlobal('fetch', status(503))
+    await expect(fetchDrivingRoute(dep, dest, null)).rejects.toMatchObject({ status: 503 })
+    vi.stubGlobal('fetch', status(400))
+    expect(await fetchDrivingRoute(dep, dest, null)).toEqual([])
+  })
+
+  it('does not cache a failed reverse geocode as the place name', async () => {
+    vi.stubGlobal('fetch', offline())
+    await expect(reverseGeocode(dep)).rejects.toThrow('Failed to fetch')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ address: { state: '東京都', country: '日本' } }) }))
+    expect(await reverseGeocode(dep)).toBe('東京都, 日本')
+  })
+
+  it('names timeouts and malformed responses', () => {
+    expect(failureReason(new DOMException('', 'TimeoutError'))).toBe('タイムアウト')
+    expect(failureReason(new SyntaxError())).toBe('応答の形式が不正です')
   })
 })

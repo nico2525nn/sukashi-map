@@ -87,7 +87,7 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
           video.onloadedmetadata = () => {
             if (video.videoWidth && video.videoHeight) setVideoAspect(video.videoWidth / video.videoHeight)
             setReady(true)
-            void video.play().catch(() => undefined)
+            video.play().catch((err: unknown) => console.error(err))
           }
           video.srcObject = stream
         }
@@ -110,8 +110,7 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
     const video = videoRef.current
     const canvas = overlayRef.current
     if (!video || !canvas) return
-    const width = video.videoWidth || 1280
-    const height = video.videoHeight || 720
+    const { videoWidth: width, videoHeight: height } = video
     canvas.width = width
     canvas.height = height
     const ctx = canvas.getContext('2d')
@@ -127,8 +126,9 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
     const token = captureId.current
     try {
       const canvas = document.createElement('canvas')
-      canvas.width = video.videoWidth || 1280
-      canvas.height = video.videoHeight || 720
+      if (!video.videoWidth || !video.videoHeight) throw new Error('カメラの映像を取得できませんでした')
+      canvas.width = video.videoWidth
+      canvas.height = video.videoHeight
       const ctx = canvas.getContext('2d')
       if (!ctx) throw new Error('Canvas unavailable')
       ctx.drawImage(video, 0, 0)
@@ -141,10 +141,11 @@ export function CameraDialog({ datasets }: CameraDialogProps) {
       })
       if (token !== captureId.current) return
       const file = new File([blob], `camera_${Date.now()}.jpg`, { type: 'image/jpeg' })
-      await openMedia(file, settings.autoLocationEnabled ? currentPosition : undefined)
+      await openMedia(file, { takenAt: new Date(), locate: settings.autoLocationEnabled ? currentPosition : undefined })
       setOpen(false)
       toast.success('撮影しました')
     } catch (err) {
+      console.error(err)
       toast.error(err instanceof Error ? err.message : '撮影に失敗しました')
     } finally {
       capturingRef.current = false

@@ -65,7 +65,7 @@ export interface TransportInfo {
   /** Resolved track (rail geometry or driving route) for TRAIN / OTHER. */
   route: Coord[][]
   photo: Photo
-  /** `YYYY-MM-DD` and `HH:mm`, the native date/time input formats. */
+  /** `YYYY-MM-DD` and `HH:mm`, the native date/time input formats; empty when unknown. */
   date: string
   time: string
   dateDisplay: DateDisplay

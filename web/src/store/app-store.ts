@@ -134,6 +134,8 @@ export function migrateStyle(old: LegacyStyle = {}): OverlayStyle {
   }
 }
 
+const STORAGE_KEY = 'sukashi-map-web'
+
 export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
@@ -186,7 +188,7 @@ export const useAppStore = create<AppState>()(
       clearHistory: () => set({ history: [] }),
     }),
     {
-      name: 'sukashi-map-web',
+      name: STORAGE_KEY,
       version: 4,
       // v4 restructured info and style; old history entries are dropped.
       migrate: (persisted) => {
@@ -198,6 +200,13 @@ export const useAppStore = create<AppState>()(
           history: [],
           presets: [...builtInPresets, ...custom.map((p) => ({ id: p.id, name: p.name, style: migrateStyle(p.style) }))],
         }
+      },
+      // The next change overwrites the stored state, so keep what could not be read.
+      onRehydrateStorage: () => (_state, error) => {
+        if (!error) return
+        console.error(error)
+        const raw = localStorage.getItem(STORAGE_KEY)
+        if (raw) localStorage.setItem(`${STORAGE_KEY}-unreadable`, raw)
       },
       partialize: (s) => ({ style: s.style, settings: s.settings, history: s.history, presets: s.presets }),
     },

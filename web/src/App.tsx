@@ -38,7 +38,8 @@ function warmUp(points: Coord[]) {
   void import('exifr')
   ensureMapDatasetsFor(points)
     .then((datasets) => import('@/lib/renderer').then(({ prewarmMap }) => prewarmMap(datasets)))
-    .catch(() => undefined)
+    // Only a head start: the editor requests the same data again and reports failures.
+    .catch((err: unknown) => console.error(err))
 }
 
 function openFiles(files: FileList) {
@@ -74,7 +75,10 @@ export default function App() {
   useEffect(() => {
     void loadOverlayFont(font, overlayText(info))
       .then(() => setFontVersion((v) => v + 1))
-      .catch(() => undefined)
+      .catch((err: unknown) => {
+        console.error(err)
+        toast.warning('フォントを読み込めませんでした。代替フォントで表示します', { id: 'font' })
+      })
   }, [font, info])
 
   useEffect(() => {

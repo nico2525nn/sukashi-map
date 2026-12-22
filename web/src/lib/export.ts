@@ -117,9 +117,9 @@ export function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-export type Delivery = 'shared' | 'downloaded' | 'cancelled'
+export type Delivery = 'shared' | 'downloaded' | 'cancelled' | 'share-failed'
 
-/** Opens the share sheet when files can be shared, otherwise downloads. */
+/** Opens the share sheet when files can be shared, otherwise (or when sharing fails) downloads. */
 export async function deliver(blob: Blob, filename: string, share: boolean): Promise<Delivery> {
   const file = new File([blob], filename, { type: blob.type })
   if (share && navigator.canShare?.({ files: [file] })) {
@@ -128,6 +128,9 @@ export async function deliver(blob: Blob, filename: string, share: boolean): Pro
       return 'shared'
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return 'cancelled'
+      console.error(err)
+      downloadBlob(blob, filename)
+      return 'share-failed'
     }
   }
   downloadBlob(blob, filename)
@@ -202,7 +205,8 @@ export async function exportVideo({ video, onProgress, signal, ...params }: Vide
       for (const track of capture?.call(video).getAudioTracks() ?? []) {
         if (!stream.getAudioTracks().some((t) => t.id === track.id)) stream.addTrack(track)
       }
-    } catch {
+    } catch (err) {
+      console.error(err)
       audioCaptureFailed = true
     }
   }
@@ -245,7 +249,11 @@ export async function exportVideo({ video, onProgress, signal, ...params }: Vide
     if (blob.size === 0) throw new Error('動画データが空です')
     const isWebm = (recorder.mimeType || mime).includes('webm')
     const durationMs = video.duration > 0 ? video.duration * 1000 : performance.now() - startedAt
-    const fixed = isWebm ? await guard(fixWebmDuration(blob, durationMs, { logger: false }).catch(() => blob)) : blob
+    const unfixed = (err: unknown) => {
+      console.error(err) // Still playable, only the duration header is missing.
+      return blob
+    }
+    const fixed = isWebm ? await guard(fixWebmDuration(blob, durationMs, { logger: false }).catch(unfixed)) : blob
     onProgress?.(1)
     return { blob: fixed, extension: isWebm ? 'webm' : 'mp4', hasAudio: stream.getAudioTracks().length > 0, audioCaptureFailed }
   } finally {

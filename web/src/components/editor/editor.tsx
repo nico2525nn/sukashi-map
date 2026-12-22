@@ -90,6 +90,8 @@ function statusMessage(status: Awaited<ReturnType<typeof deliver>>, ext: string)
       return '共有メニューを開きました'
     case 'cancelled':
       return '共有をキャンセルしました'
+    case 'share-failed':
+      return `共有できなかったため、${ext.toUpperCase()} を保存しました`
     case 'downloaded':
       return `${ext.toUpperCase()} を保存しました`
   }
@@ -130,7 +132,10 @@ export function Editor({ media, datasets, mapState, renderKey, onRetryMap }: Edi
     abortRef.current = controller
     setProgress(0)
     try {
-      await loadOverlayFont(style.font, overlayText(info)).catch(() => undefined)
+      await loadOverlayFont(style.font, overlayText(info)).catch((err: unknown) => {
+        console.error(err)
+        toast.warning('フォントを読み込めなかったため、代替フォントで書き出します')
+      })
       const params = { info, style, crop, datasets: mapDatasets }
       toast.success(await runExport({ media, request, params, defaultFormat: exportFormat, onProgress: setProgress, signal: controller.signal }))
     } catch (err) {

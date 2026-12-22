@@ -1,4 +1,5 @@
 import { loadRailLines } from '@/lib/data'
+import { HttpError } from '@/lib/errors'
 import type { Coord, Train } from '@/types'
 
 const SNAP_DEG = 0.05 // ~5.5 km: a station must be near the line
@@ -42,10 +43,9 @@ const geometryCache = new Map<string, Promise<Coord[][]>>()
 function fetchGeometry(key: string): Promise<Coord[][]> {
   const cached = geometryCache.get(key)
   if (cached) return cached
-  const promise = fetch(`${import.meta.env.BASE_URL}data/rail_geometry/${key}.json`, {
-    signal: AbortSignal.timeout(5000),
-  }).then(async (res) => {
-    if (!res.ok) throw new Error(`rail geometry ${key}: ${res.status}`)
+  const url = `${import.meta.env.BASE_URL}data/rail_geometry/${key}.json`
+  const promise = fetch(url, { signal: AbortSignal.timeout(5000) }).then(async (res) => {
+    if (!res.ok) throw new HttpError(url, res.status)
     const data = (await res.json()) as { chains?: string[] }
     return (data.chains ?? []).map(decodePolyline).filter((chain) => chain.length >= 2)
   })

@@ -243,8 +243,10 @@ function ColorField({
     try {
       const result = await new EyeDropperCtor().open()
       onChange(result.sRGBHex)
-    } catch {
-      // User cancelled.
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return // The user cancelled.
+      console.error(err)
+      toast.error('色を取得できませんでした')
     }
   }
 

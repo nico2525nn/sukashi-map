@@ -1,3 +1,4 @@
+import { failureReason, HttpError } from '@/lib/errors'
 import { formatLatLon } from '@/lib/geo'
 import type { AirlineEntry, AirportRecord, Coord, RailLineEntry, StationRecord } from '@/types'
 
@@ -44,7 +45,7 @@ const LIMIT = 24
 
 async function fetchJson<T>(url: string | URL, timeoutMs = 10_000): Promise<T> {
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
-  if (!res.ok) throw new Error(`${String(url)}: ${res.status}`)
+  if (!res.ok) throw new HttpError(String(url), res.status)
   return (await res.json()) as T
 }
 
@@ -101,11 +102,17 @@ interface PhotonResponse {
   features?: { geometry?: { coordinates?: [number, number] }; properties?: Record<string, string | undefined> }[]
 }
 
-/** Curated places plus Photon geocoding; falls back to the curated list offline. */
-export async function searchPlaces(query: string, bias: Coord | null): Promise<PlaceCandidate[]> {
+export interface PlaceSearch {
+  places: PlaceCandidate[]
+  /** Why the online half is missing; null when the list is complete. */
+  failure: string | null
+}
+
+/** Curated places plus Photon geocoding. Offline the curated matches are still returned, marked with [failure]. */
+export async function searchPlaces(query: string, bias: Coord | null): Promise<PlaceSearch> {
   const q = query.trim()
   const local = curatedPlaces.filter((p) => matches(q.toUpperCase(), p.name, p.subtitle))
-  if (!q) return local.slice(0, 18)
+  if (!q) return { places: local.slice(0, 18), failure: null }
   const url = new URL('https://photon.komoot.io/api/')
   url.searchParams.set('q', q)
   url.searchParams.set('limit', '12')
@@ -113,7 +120,12 @@ export async function searchPlaces(query: string, bias: Coord | null): Promise<P
     url.searchParams.set('lat', String(bias.lat))
     url.searchParams.set('lon', String(bias.lon))
   }
-  const json = await fetchJson<PhotonResponse>(url, 4500).catch((): PhotonResponse => ({}))
+  let failure: string | null = null
+  const json = await fetchJson<PhotonResponse>(url, 4500).catch((err: unknown): PhotonResponse => {
+    console.error(err)
+    failure = failureReason(err)
+    return {}
+  })
   const remote = (json.features ?? []).flatMap((f): PlaceCandidate[] => {
     const [lon, lat] = f.geometry?.coordinates ?? []
     const props = f.properties ?? {}
@@ -123,13 +135,16 @@ export async function searchPlaces(query: string, bias: Coord | null): Promise<P
     return [{ name, subtitle, coord: { lat, lon } }]
   })
   const unique = new Map([...local, ...remote].map((p) => [`${p.name}:${p.coord.lat.toFixed(2)}:${p.coord.lon.toFixed(2)}`, p]))
-  return [...unique.values()].slice(0, 20)
+  return { places: [...unique.values()].slice(0, 20), failure }
 }
 
 let lastNominatim = 0
 const reverseCache = new Map<string, string>()
 
-/** Region / country label for a coordinate, rate-limited to Nominatim's 1 request per second. */
+/**
+ * Region / country label for a coordinate, rate-limited to Nominatim's 1 request per second.
+ * Rejects when the lookup fails, so a failure is neither cached nor mistaken for a place name.
+ */
 export async function reverseGeocode(coord: Coord): Promise<string> {
   const key = `${coord.lat.toFixed(4)},${coord.lon.toFixed(4)}`
   const cached = reverseCache.get(key)
@@ -140,28 +155,33 @@ export async function reverseGeocode(coord: Coord): Promise<string> {
   for (const [k, v] of Object.entries({ format: 'jsonv2', lat: coord.lat, lon: coord.lon, zoom: 14, addressdetails: 1, 'accept-language': 'ja,en' })) {
     url.searchParams.set(k, String(v))
   }
-  const json = await fetchJson<{ display_name?: string; address?: Record<string, string | undefined> }>(url, 4500).catch(() => null)
-  const a = json?.address ?? {}
+  const json = await fetchJson<{ display_name?: string; address?: Record<string, string | undefined> }>(url, 4500)
+  const a = json.address ?? {}
   const region = a.state ?? a.province ?? a.region ?? a.city ?? a.town ?? a.village
   const label =
     [region, a.country].filter(Boolean).join(', ') ||
-    json?.display_name?.split(',').slice(0, 2).join(', ') ||
+    json.display_name?.split(',').slice(0, 2).join(', ') ||
     formatLatLon(coord)
   reverseCache.set(key, label)
   return label
 }
 
-/**
- * OSRM driving route. The photo is used as a waypoint only when it does not create
- * a detour longer than 145% of the direct chord (kept in sync with Android).
- */
 const gap = (a: Coord, b: Coord) => Math.hypot(a.lat - b.lat, a.lon - b.lon)
 
+/**
+ * OSRM driving route: empty when no road connects the points, rejects when the request fails.
+ * The photo is used as a waypoint only when it does not create a detour longer than
+ * 145% of the direct chord (kept in sync with Android).
+ */
 export async function fetchDrivingRoute(dep: Coord, dest: Coord, via: Coord | null): Promise<Coord[][]> {
   const useVia = via != null && gap(via, dep) > 0.01 && gap(via, dest) > 0.01 && gap(via, dep) + gap(via, dest) <= gap(dep, dest) * 1.45
   const waypoints = (useVia ? [dep, via, dest] : [dep, dest]).map((p) => `${p.lon},${p.lat}`).join(';')
   const url = `https://router.project-osrm.org/route/v1/driving/${waypoints}?overview=full&geometries=geojson`
-  const json = await fetchJson<{ routes?: { geometry?: { coordinates?: [number, number][] } }[] }>(url, 8000).catch(() => null)
+  const json = await fetchJson<{ routes?: { geometry?: { coordinates?: [number, number][] } }[] }>(url, 8000).catch((err: unknown) => {
+    // OSRM answers "NoRoute" / "NoSegment" (e.g. across an ocean) with 400.
+    if (err instanceof HttpError && err.status === 400) return null
+    throw err
+  })
   const coords = json?.routes?.[0]?.geometry?.coordinates ?? []
   return coords.length ? [coords.map(([lon, lat]) => ({ lon, lat }))] : []
 }

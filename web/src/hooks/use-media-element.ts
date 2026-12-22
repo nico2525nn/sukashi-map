@@ -24,7 +24,8 @@ export function useMediaElement(media: MediaAsset): { element: MediaElement | nu
       'loadeddata',
       () => {
         setVideo(el)
-        void el.play().catch(() => undefined)
+        // Autoplay may be refused; the first frame shows and the play button still works.
+        el.play().catch(() => undefined)
       },
       { once: true },
     )

@@ -170,6 +170,12 @@ describe('migrateStyle', () => {
 const textSizes = (row: Row | undefined) => row?.spans.flatMap((s) => (s.kind === 'text' ? [s.size] : [])) ?? []
 
 describe('buildRows', () => {
+  it('leaves out a date that is not known', () => {
+    const spot: TransportInfo = { ...base, mode: 'SPOT', spot: { lines: ['A', '', ''] }, photo: { ...base.photo, display: 'NONE' }, dateDisplay: 'DATE_AND_TIME' }
+    expect(buildRows(ctx, spot, defaultOverlayStyle, 1, 1000)).toHaveLength(2)
+    expect(buildRows(ctx, { ...spot, date: '', time: '' }, defaultOverlayStyle, 1, 1000)).toHaveLength(1)
+  })
+
   const ctx = { font: '', measureText: (text: string) => ({ width: text.length * 10 }) } as unknown as CanvasRenderingContext2D
 
   it('keeps a flight + registration row tall enough for an enlarged subtitle', () => {

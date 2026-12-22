@@ -179,19 +179,24 @@ function locationLabel(info: TransportInfo): string {
   }
 }
 
+function dateLabel({ date, time, dateDisplay }: TransportInfo): string {
+  if (dateDisplay === 'NONE' || !date) return ''
+  const day = date.replaceAll('-', '/')
+  return dateDisplay === 'DATE_AND_TIME' && time ? `${day} ${time}` : day
+}
+
 export function buildRows(ctx: CanvasRenderingContext2D, info: TransportInfo, style: OverlayStyle, unit: number, width: number): Row[] {
   const u = overlayUnits(style, unit)
   const fits = (row: Row) => rowWidth(ctx, style, row) <= width * 0.5
   const location = locationLabel(info)
-  const date = info.date.replaceAll('-', '/')
-  const dateText = info.dateDisplay === 'DATE_AND_TIME' ? `${date} ${info.time}` : date
+  const date = dateLabel(info)
   const rows: Row[] = [
     ...transportRows(info, u, fits),
     {
       spans: location ? [{ kind: 'pin', size: 26 * u.location }, { kind: 'gap', size: 8 * u.location }, ...spaced(0, [text(location, 28 * u.location)])] : [],
       height: 38 * u.location,
     },
-    { spans: info.dateDisplay === 'NONE' ? [] : spaced(0, [text(dateText, 25 * u.date, 0.82)]), height: 34 * u.date },
+    { spans: date ? spaced(0, [text(date, 25 * u.date, 0.82)]) : [], height: 34 * u.date },
   ]
   return rows.filter((row) => row.spans.length > 0)
 }
