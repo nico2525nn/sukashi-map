@@ -276,3 +276,13 @@ input[type='color'].color-swatch::-moz-color-swatch {
     min-height: 44px;
   }
 }
+
+/* A 40px target around sonner's 20px close button: the transparent border takes the taps. */
+[data-sonner-toast][data-styled='true'] [data-close-button] {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  min-height: 40px;
+  border: 10px solid transparent !important;
+  background-clip: padding-box !important;
+}
